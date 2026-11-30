@@ -6,6 +6,7 @@ on:
       - 'src/Packory/NuGetEndpoints.cs'
       - 'src/Packory/NugetUpstreamIntegrity.cs'
       - 'scripts/smoke-nuget.sh'
+      - 'scripts/diagnose-live-nuget.sh'
       - 'scripts/smoke-npm.sh'
       - 'src/Packory/Settings.cs'
       - 'src/Packory/appsettings.json'
