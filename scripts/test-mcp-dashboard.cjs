@@ -609,6 +609,49 @@ async function main() {
       assert.equal(await h.page.locator('#nav-reviews').isVisible(), false);
       assert.ok(h.calls.some(x => x.kind === 'capabilities' && x.authorization === `Bearer ${newToken}`));
     });
+    await scenario('native publisher rejects empty private scope without falling back globally', defaultReply, async h => {
+      await h.page.locator('a[href="#settings"][data-route]').click();
+      await h.page.locator('#token').fill(oldToken);
+      await h.page.locator('#token').press('Tab');
+      await h.page.locator('#nav-publish').waitFor({ state: 'visible' });
+      await h.page.locator('#nav-publish').click();
+      const nativePaths = [];
+      await h.page.route(url => /^\/(?:feeds\/|raw\/|v2\/)/.test(url.pathname), async route => {
+        nativePaths.push(new URL(route.request().url()).pathname);
+        await route.fulfill({ status: 201, body: '' });
+      });
+      // Call the actual app function to bypass native HTML form validation.
+      async function publish(kind, destination, id) {
+        return h.page.evaluate(async ({ kind, destination, id }) => {
+          document.getElementById('publish-kind').value = kind;
+          document.getElementById('publish-feed').value = destination;
+          document.getElementById('publish-feed-id').value = id;
+          document.getElementById('publish-name').value = 'demo';
+          document.getElementById('publish-version').value = '1.0';
+          document.getElementById('publish-oci-mode').value = 'manifest';
+          document.getElementById('publish-metadata').value = '{"schemaVersion":2}';
+          const transfer = new DataTransfer();
+          transfer.items.add(new File(['fixture'], 'demo.bin'));
+          document.getElementById('publish-file').files = transfer.files;
+          try { await publishSelectedPackage(); return 'published'; }
+          catch (error) { return error.message; }
+        }, { kind, destination, id });
+      }
+      for (const kind of ['raw', 'oci']) {
+        for (const id of ['', '   ', '../global', 'a', 'UPPER']) {
+          assert.equal(await publish(kind, 'private', id), 'Invalid feed ID');
+        }
+      }
+      assert.deepEqual(nativePaths, [], 'invalid private scope must issue no native request');
+      assert.equal(await publish('raw', 'private', '  1team  '), 'published');
+      assert.equal(await publish('oci', 'private', 'team-demo'), 'published');
+      assert.equal(await publish('raw', '', 'stale-private-id'), 'published');
+      assert.equal(await publish('oci', '', 'stale-private-id'), 'published');
+      assert.deepEqual(nativePaths, [
+        '/feeds/1team/raw/demo/1.0', '/v2/feeds/team-demo/demo/manifests/1.0',
+        '/raw/demo/1.0', '/v2/demo/manifests/1.0'
+      ]);
+    });
     await scenario('browser SSO session and CSRF headers', call => {
       if (call.kind === 'session')
         return { enabled: true, authenticated: true, role: 'admin', csrfToken: 'synthetic-csrf-token' };
