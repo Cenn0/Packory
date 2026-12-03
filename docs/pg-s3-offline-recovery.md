@@ -17,6 +17,15 @@ restored table fingerprints, so a dump containing unrecorded AI tables
 cannot pass as complete evidence. Keep the encryption keyring separately
 in the operator's secret backup; it is never exported into public evidence.
 
+Connector-enabled installations also maintain authoritative MCP and database
+connector table groups independently of the core database schema. New backups
+include fingerprints for every table in each present group; an incomplete
+group or a connector ledger without a versioned core schema is rejected.
+Older snapshots without these groups are not proof of connector recovery.
+Treat the database dump and credential keyring as sensitive recovery material;
+verify restored connector identities, authorization and credential usability
+in an isolated environment before enabling any connector.
+
 - Packory writers stopped; independent operational confirmation of an offline window.
 - PostgreSQL client binaries `pg_dump` and `pg_restore` compatible with the **destination server major version**; Python 3, `boto3`, `psycopg[binary]`. For a PostgreSQL 16 target use both client tools from PostgreSQL 16: a newer `pg_restore` can emit settings such as `transaction_timeout` that PostgreSQL 16 does not accept. Do not infer client versions from the hosted runner or operator OS; check the actual binaries before a restore.
 - Existing `PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE`, `PGPASSWORD` environment variables loaded **outside Git and shell history**. The exact source database and restored target database must be separate.
@@ -48,7 +57,7 @@ python3 scripts/pg_s3_snapshot.py restore --snapshot /secure/offline-copy-001 \
 
 ## Guarantees and boundaries
 
-**Works in code:** a versioned offline snapshot format, per-object SHA-256 verification, explicit freeze/lease precondition, isolated current-state restore, and PostgreSQL per-table row fingerprint comparison for schema 2 and newer snapshots. Formats 3 and 4 on Packory database V7 additionally require Skill approval decisions and MCP Registry review/audit tables to exist **before taking a backup**, and both compare those four tables against an isolated restore. Format 4 also validates Maven metadata references for database V11+. Legacy schema 1 snapshots verify only recorded row counts. **Legacy schema 2 snapshots generated against Packory database V7 also lack full Skill/MCP approval-ledger fingerprint coverage.** They remain readable for compatibility but must not be accepted as complete release/identity recovery evidence. Both limitations require independent inspection before an operational restore. The fingerprint format uses PostgreSQL JSON rendering and C collation; use compatible PostgreSQL versions when comparing source and target.
+**Works in code:** a versioned offline snapshot format, per-object SHA-256 verification, explicit freeze/lease precondition, isolated current-state restore, and PostgreSQL per-table row fingerprint comparison for schema 2 and newer snapshots. Formats 3 and 4 on Packory database V7 additionally require Skill approval decisions and MCP Registry review/audit tables to exist **before taking a backup**, and both compare those four tables against an isolated restore. Format 4 also validates Maven metadata references for database V11+. For V13, V14 and V15 it additionally covers the required feed npm tags, Cargo yank records and npm deprecations, respectively, including their reference inventories. Legacy schema 1 snapshots verify only recorded row counts. **Legacy schema 2 snapshots generated against Packory database V7 also lack full Skill/MCP approval-ledger fingerprint coverage.** They remain readable for compatibility but must not be accepted as complete release/identity recovery evidence. Both limitations require independent inspection before an operational restore. The fingerprint format uses PostgreSQL JSON rendering and C collation; use compatible PostgreSQL versions when comparing source and target.
 
 **Tests:** Synthetic S3 and snapshot-corruption tests in `tests/test_pg_s3_snapshot.py` (CI), including detection of changed metadata without changed row counts and tampered feed inventories, and missing/tampered Skill approval and MCP Registry review fingerprints. CI exercises an isolated restore against a real PostgreSQL 16 service and a Moto S3 emulator, but there is no independent real-provider recovery acceptance. These hashes do not prove referential integrity between every metadata record and artifact bytes or successful native-client reads.
 
