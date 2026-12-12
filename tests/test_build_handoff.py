@@ -100,6 +100,24 @@ class Handoff(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             self.fetch()
 
+    def test_cli_independent_pin_and_read_only_verification(self):
+        def run(*args, consumer=True):
+            env = dict(os.environ, PACKORY_ORIGIN=self.origin, PACKORY_FEED_READ=self.read)
+            env.pop("PACKORY_FEED_PUBLISH", None)
+            if not consumer:
+                env["PACKORY_FEED_PUBLISH"] = self.write
+            return subprocess.run([sys.executable, ROOT / "scripts/build_handoff.py", *args],
+                                  env=env, capture_output=True, text=True, timeout=20)
+
+        pin = json.loads(run("pin", self.spec).stdout)["manifest_sha256"]
+        self.assertEqual(run("publish", self.spec, self.src, consumer=False).returncode, 0)
+        self.assertEqual(run("verify", self.spec, "--expected", pin).returncode, 0)
+        self.assertNotEqual(run("fetch", self.spec, self.dst).returncode, 0)
+        self.assertNotEqual(run("fetch", self.spec, self.dst, "--expected", "0"*64).returncode, 0)
+        self.assertFalse(self.dst.exists())
+        self.assertEqual(run("fetch", self.spec, self.dst, "--expected", pin).returncode, 0)
+        self.assertEqual(self.dst.read_bytes(), self.src.read_bytes())
+
     def test_wrong_grant_and_revision(self):
         self.publish()
         with self.assertRaisesRegex(ValueError, "403"):

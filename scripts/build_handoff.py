@@ -92,9 +92,13 @@ class Feed:
             client.close()
 
 
-def exchange(action, path, file, origin, reader, writer=None):
+def exchange(action, path, file, origin, reader, writer=None, *, expected=None):
+    require(action in ("publish", "fetch", "verify"), "invalid operation")
+    require((file is None) == (action == "verify"), "unexpected or missing file")
     doc, data = manifest(path)
     pin = digest(data)
+    if expected is not None:
+        require(expected == pin, "unexpected manifest digest")
     feed = Feed(origin, doc["feed"], reader)
     payload = "build-" + doc["artifact"] + "/" + doc["sha256"]
     receipt = "manifest-" + doc["artifact"] + "/" + pin
@@ -114,6 +118,8 @@ def exchange(action, path, file, origin, reader, writer=None):
         require(doc["expires"] > time.time(), "expired before publication")
         sender.request(receipt, upload=data, size=len(data))
     require(feed.request(receipt, size=len(data)) == pin, "manifest mismatch")
+    if action == "verify":
+        require(feed.request(payload, size=size) == doc["sha256"], "digest mismatch")
     if action == "fetch":
         with tempfile.TemporaryDirectory(dir=file.parent) as tmp:
             staged = Path(tmp) / "download"
@@ -121,18 +127,28 @@ def exchange(action, path, file, origin, reader, writer=None):
                 require(feed.request(payload, size=size, output=output) == doc["sha256"], "digest mismatch")
             require(doc["expires"] > time.time(), "expired during download")
             os.link(staged, file)
+    if action != "fetch":
+        require(doc["expires"] > time.time(), "expired during exchange")
     return pin
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["publish", "fetch"])
+    parser.add_argument("action", choices=["pin", "publish", "fetch", "verify"])
     parser.add_argument("manifest", type=Path, help="independently trusted build-v1 JSON")
-    parser.add_argument("file", type=Path)
+    parser.add_argument("file", type=Path, nargs="?")
+    parser.add_argument("--expected", help="canonical manifest SHA-256 from the trusted task record")
     args = parser.parse_args()
     try:
-        pin = exchange(args.action, args.manifest, args.file, os.environ["PACKORY_ORIGIN"],
-                       os.environ.get("PACKORY_FEED_READ"), os.environ.get("PACKORY_FEED_PUBLISH"))
+        if args.action == "pin":
+            require(args.file is None and args.expected is None, "pin takes only the manifest")
+            pin = digest(manifest(args.manifest)[1])
+        else:
+            if args.action != "publish":
+                require(args.expected is not None, "consumer requires --expected")
+            pin = exchange(args.action, args.manifest, args.file, os.environ["PACKORY_ORIGIN"],
+                           os.environ.get("PACKORY_FEED_READ"), os.environ.get("PACKORY_FEED_PUBLISH"),
+                           expected=args.expected)
         print(json.dumps({"action": args.action, "manifest_sha256": pin}))
     except (OSError, KeyError, TypeError, RecursionError, ValueError, http.client.HTTPException) as exc:
         print("Build handoff failed:", str(exc) if type(exc) is ValueError else type(exc).__name__,

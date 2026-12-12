@@ -50,9 +50,17 @@ bytes agreed on by the project. The run and attempt are positive integers.
 ```
 
 ```sh
+python3 scripts/build_handoff.py pin build.json
 python3 scripts/build_handoff.py publish build.json input.bin
-python3 scripts/build_handoff.py fetch build.json output.bin
+python3 scripts/build_handoff.py verify build.json --expected "$EXPECTED_MANIFEST_SHA256"
+python3 scripts/build_handoff.py fetch build.json output.bin --expected "$EXPECTED_MANIFEST_SHA256"
 ```
+
+The offline pin command computes the canonical digest for the independently
+reviewed task record. Deliver that digest separately from the downloaded
+manifest. Both consumer commands require this trusted value. Verify reads
+the full payload without installing it. Fetch includes verification, so use
+one consumer command per task to avoid redundant downloads.
 
 The producer snapshots input into temporary storage and checks it before
 upload. Coordinates are build-{artifact}/{sha256} followed by
