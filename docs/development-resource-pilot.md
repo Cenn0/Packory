@@ -34,6 +34,15 @@ The shared [security guidance](../.agents/policy/security-boundaries.md) and [ev
 
 This integration does not register a Packory plugin, upload a Skill through the product, enable MCP or database connectors, or invoke a device, registry or network endpoint. No credential is needed for its offline checks. It does not alter application APIs, storage, deployment configuration or repository instructions.
 
+## Byte-preserving checkouts
+
+The pinned manifest and managed resources have LF line endings in Git. The
+repository enforces LF for those paths even when core.autocrlf is true.
+For existing worktrees containing converted files, preserve local edits and
+verify a fresh clean checkout. Never replace the reviewed digest to accommodate
+a line-ending conversion. The CI export check exercises this independently
+of the platform-specific host qualification.
+
 ## Offline readback and drift checks
 
 From the checkout root:
