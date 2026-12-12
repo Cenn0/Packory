@@ -231,6 +231,74 @@ public sealed class SkillAiFeatureTests : IDisposable
         Assert.Equal("SCAN_FAILED", SkillScanResult.Parse(report.ToJsonString(), digest).State);
     }
 
+    [Fact]
+    public void UpgradeOfPopulatedSkillMetadataLeavesPriorSubmissionsIneligible()
+    {
+        var settings = new Settings { DataDirectory = folder, MetadataProvider = "sqlite" };
+        var security = new SkillSecurityStore(settings);
+        security.Initialize();
+        var hash = new string('a', 64);
+        Assert.True(security.TryStage("before", "1", "Synthetic", hash, $"skill-staging/{hash}.zip"));
+        Assert.True(security.SaveResult("before", "1", hash, "NEEDS_REVIEW", 1, null, null));
+        using (var db = new Database(settings).Open())
+        using (var cmd = db.CreateCommand())
+        {
+            cmd.CommandText = "ALTER TABLE skill_security_revisions DROP COLUMN ai_intake_revision";
+            cmd.ExecuteNonQuery();
+        }
+        security.Initialize();
+        security.Initialize();
+        store.Save(new(store.Configuration().Configuration with {
+            Enabled = true, Trigger = "new-only", EndpointId = Local.Id, Model = "synthetic"
+        }, null, false, "Enable after upgrade"), "operator");
+        Assert.Equal("NEEDS_REVIEW", security.Get("before", "1")!.State);
+        Assert.Empty(store.AutomaticCandidates());
+    }
+
+    [Fact]
+    public void NewOnlyIntakeExcludesHistoryBackfillsAndNewVersionsAcrossRestarts()
+    {
+        var settings = new Settings { DataDirectory = folder, MetadataProvider = "sqlite" };
+        new Database(settings).Initialize();
+        var security = new SkillSecurityStore(settings);
+        security.Initialize();
+        SkillSecurityStore.Revision Stage(string name, string version, char label, string state, bool receipt = true)
+        {
+            var hash = new string(label, 64);
+            Assert.True(security.TryStage(name, version, "Synthetic", hash, $"skill-staging/{hash}.zip",
+                receipt ? hash : null, receipt ? DateTimeOffset.UtcNow.AddDays(1).ToString("O") : null,
+                store.NewSkillIntakeRevision()));
+            Assert.True(security.SaveResult(name, version, hash, state, 0, null, null));
+            return security.Get(name, version)!;
+        }
+        var pending = Stage("existing", "1", 'a', "NEEDS_REVIEW");
+        var quarantined = Stage("held", "1", 'b', "QUARANTINED");
+        var cfg = store.Configuration().Configuration with {
+            Enabled = true, Trigger = "new-only", EndpointId = Local.Id, Model = "synthetic" };
+        Assert.Throws<InvalidDataException>(() => (cfg with { RequireForApproval = true }).Validate(deployment, false));
+        var active = store.Save(new(cfg, null, false, "New uploads only"), "operator").Configuration;
+        Assert.Empty(store.AutomaticCandidates());
+        var next = Stage("existing", "2", 'c', "NEEDS_REVIEW");
+        var backfill = Stage("backfill", "1", 'd', "NEEDS_REVIEW", receipt: false);
+        var fresh = Stage("fresh", "1", 'e', "NEEDS_REVIEW");
+        Assert.True(security.TryTransition("held", "1", quarantined.Sha256, "QUARANTINED",
+            "QUEUED", "operator", "Synthetic rescan"));
+        Assert.True(security.SaveResult("held", "1", quarantined.Sha256, "NEEDS_REVIEW", 1, null, null));
+        security.Initialize();
+        var reopened = new SkillAiStore(settings, deployment, new SkillAiSecrets(deployment));
+        reopened.Initialize();
+        Assert.Equal("fresh", Assert.Single(reopened.AutomaticCandidates()).Name);
+        foreach (var old in new[] { pending, quarantined, next, backfill })
+            Assert.Throws<InvalidOperationException>(() => reopened.Queue(old, Guid.NewGuid().ToString("N"),
+                "operator", "Historical job"));
+        Assert.Equal("QUEUED", reopened.Queue(fresh, "", "system", "Eligible upload", automatic: true).State);
+        Assert.Empty(store.AutomaticCandidates());
+        reopened.Save(new(active, null, false, "Policy revision changed"), "operator");
+        Assert.Empty(reopened.AutomaticCandidates());
+        Assert.Throws<InvalidOperationException>(() =>
+            reopened.Queue(fresh, "", "system", "Stale submission", automatic: true));
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true);
