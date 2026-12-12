@@ -57,6 +57,10 @@ realm = {
         "standardFlowEnabled": False, "directAccessGrantsEnabled": False,
         "defaultClientScopes": ["packory.read", "packory.write"],
         "protocolMappers": [
+            {"name": "build-feed-read", "protocol": "openid-connect",
+             "protocolMapper": "oidc-hardcoded-claim-mapper",
+             "config": {"claim.name": "packory_feed", "claim.value": "alpha-feed:read",
+                        "jsonType.label": "String", "access.token.claim": "true"}},
             {"name": "packory-api-audience", "protocol": "openid-connect",
              "protocolMapper": "oidc-audience-mapper",
              "config": {"included.client.audience": "packory-api",
@@ -160,6 +164,9 @@ rm "$WORK/validation/signature.bin"
 VALIDATION_DIGEST="$(sha256sum "$WORK/validation/synthetic-run.json" | cut -d' ' -f1)"
 
 BASE="http://127.0.0.1:18083"
+BUILD_ADMIN="$(openssl rand -hex 32)"
+PACKORY_ADMIN_TOKEN="$BUILD_ADMIN" \
+PACKORY_BUILD_DISCOVERY_ENABLED=true \
 PACKORY_OIDC_AUTHORITY="https://localhost:8443/realms/packory-test" \
 PACKORY_OIDC_AUDIENCE="packory-api" \
 PACKORY_VALIDATION_ENABLED=true \
@@ -195,6 +202,7 @@ test "$STATUS" = 400
 printf 'TLS Keycloak issuer discovery, JWT signature and scope authorization passed.\n'
 
 # Exercise the actual stateful Streamable HTTP endpoint, not a mocked token parser.
+PACKORY_TEST_BUILD_ADMIN="$BUILD_ADMIN" \
 PACKORY_TEST_MCP_BASE="$BASE" \
 PACKORY_TEST_MCP_REGULAR_TOKEN="$ACCESS_TOKEN" \
 PACKORY_TEST_MCP_VALIDATION_TOKEN="$VALIDATION_TOKEN" \

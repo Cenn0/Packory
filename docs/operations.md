@@ -1,5 +1,14 @@
 # Operations and security guidance
 
+## NuGet registration upgrade
+
+For the official nuget.org mirror, remove any explicit override of the old
+`https://api.nuget.org/v3/registration5-semver2/` default or set
+`PACKORY_NUGET_REGISTRATION_URL` to `https://api.nuget.org/v3/registration5-gz-semver2/`.
+Check configuration files as well as environment variables. The catalog SHA-512
+fallback requires both official endpoints when the checksum sidecar is missing.
+Leave custom upstreams on their own matching registration endpoints.
+
 ## Deployment topology
 
 Deploy one Packory instance behind a TLS reverse proxy on a controlled host. The default Compose file publishes `127.0.0.1:8080:8080` and stores data in a named Docker volume. Set `PACKORY_PUBLIC_BASE_URL` to the externally reachable HTTPS origin, because it is embedded in NuGet service-index and npm download URLs. Do **not** enable untrusted forwarded header handling and do **not** put sensitive token material in checked-in examples.
@@ -21,7 +30,7 @@ Deploy one Packory instance behind a TLS reverse proxy on a controlled host. The
 | `PACKORY_DATA_DIRECTORY` | `./data` or `/data` in Docker | SQLite + blob root |
 | `PACKORY_PUBLIC_BASE_URL` | `http://localhost:8080` | Absolute public origin; browser SSO requires HTTPS except on loopback |
 | `PACKORY_NUGET_UPSTREAM_URL` | `https://api.nuget.org/v3-flatcontainer/` | Trusted NuGet flat container |
-| `PACKORY_NUGET_REGISTRATION_URL` | `https://api.nuget.org/v3/registration5-semver2/` | Trusted NuGet registration source |
+| `PACKORY_NUGET_REGISTRATION_URL` | `https://api.nuget.org/v3/registration5-gz-semver2/` | Trusted NuGet registration source |
 | `PACKORY_NPM_UPSTREAM_URL` | `https://registry.npmjs.org/` | Trusted npm upstream |
 | `PACKORY_ANONYMOUS_READ` | `true` | Permit unauthenticated registry read |
 | `PACKORY_OCI_AUTHENTICATED_PING` | `false` | Require writer authentication for Docker `/v2/` negotiation even if generic reads are anonymous; see OCI docs for pull tradeoff |
@@ -601,3 +610,11 @@ There are at most 100 active database definitions, 32 queries per definition and
 Only an active writer executes connectors. An in-flight call and a configuration mutation share a bounded gate; a successful disable/delete denies subsequent calls, while a busy operation may return 429. External effects already dispatched are not rolled back by a later local disable or lease loss. Use deployment-owned firewall/network policy if every driver connection or certificate lookup must be restricted.
 
 Back up the metadata and private keyring together, with separate secure handling for the keyring. SQLite backups naturally include the connector tables. The PostgreSQL/S3 snapshot manifest and restore verifier include the remote connector configuration/audit/ID family and the database schema/configuration/audit/ID family as complete optional groups. Partial groups, omitted identity ledgers and mismatched connector fingerprints fail verification; genuine older snapshots without connector tables remain supported. Restore tombstones as well as current definitions so deleted IDs cannot inherit old grants. Restart with outbound execution disabled, verify trusted targets and credentials, then re-enable and test approved queries. The archive never replaces the need to preserve the keyring and appropriate filesystem permissions.
+
+## Private build receipt discovery
+
+[Private build lookup](build-handoff.md#private-discovery) adds opt-in
+find_project_artifacts for an explicitly authorized OIDC reader of one
+private Raw feed. PACKORY_BUILD_DISCOVERY_ENABLED defaults to false.
+Managed feed readers use the CLI. The global catalog remains unchanged.
+Broader feed enumeration and native installation guidance remain open.

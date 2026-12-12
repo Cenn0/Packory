@@ -111,6 +111,61 @@ public sealed class FeedRawTests
     }
 
     [Fact]
+    public async Task PrivateBuildReceiptsArePagedAndBoundToTheCurrentFeedAndTask()
+    {
+        using var host = new Host();
+        using var client = host.CreateClient();
+        var db = host.Services.GetRequiredService<IPackageDatabase>();
+        var cfg = new Settings
+        {
+            BuildDiscoveryEnabled = true, OidcAuthority = "https://issuer.example.invalid", OidcAudience = "packory"
+        };
+        var http = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        http.Request.Headers.Authorization = "Bearer synthetic-build-claims";
+        // Unit-level principal only. The Keycloak workflow covers JWT validation and dispatch.
+        Access.RecordValidatedJwt(http, new System.Security.Claims.ClaimsPrincipal(
+            new System.Security.Claims.ClaimsIdentity(new[]
+            {
+                new System.Security.Claims.Claim("scope", "packory.read"),
+                new System.Security.Claims.Claim("packory_feed", "alpha-feed:read")
+            }, "synthetic")));
+        var context = new Microsoft.AspNetCore.Http.HttpContextAccessor { HttpContext = http };
+        var commit = new string('a', 40);
+        var name = ProjectBuildTools.Name("demo", "task-1", commit);
+        JsonElement Lookup(string feed, string? cursor = null, string task = "task-1") =>
+            JsonSerializer.SerializeToElement(ProjectBuildTools.Find(feed, "demo", task, commit,
+                context, cfg, db, cursor));
+
+        await CreateFeed(client, "alpha-feed");
+        await CreateFeed(client, "beta-feed");
+        var expected = new List<string>();
+        for (var i = 0; i < 22; i++)
+        {
+            var bytes = Encoding.ASCII.GetBytes("candidate-" + i);
+            var pin = Convert.ToHexStringLower(SHA256.HashData(bytes));
+            var feed = i == 21 ? "beta-feed" : "alpha-feed";
+            if (i < 21) expected.Add(pin);
+            Assert.Equal(HttpStatusCode.Created, await Status(client, HttpMethod.Put,
+                $"/feeds/{feed}/raw/{name}/{pin}", Admin, bytes));
+        }
+        var first = Lookup("alpha-feed");
+        var marker = first.GetProperty("next_cursor").GetString();
+        Assert.NotNull(marker);
+        var second = Lookup("alpha-feed", marker);
+        Assert.Equal(JsonValueKind.Null, second.GetProperty("next_cursor").ValueKind);
+        Assert.Equal(expected.Order(StringComparer.Ordinal), new[] { first, second }
+            .SelectMany(page => page.GetProperty("unverified_candidates").EnumerateArray())
+            .Select(pin => pin.GetString()));
+        Assert.Throws<UnauthorizedAccessException>(() => Lookup("beta-feed"));
+        Assert.Throws<ModelContextProtocol.McpProtocolException>(() => Lookup("alpha-feed", marker, "other"));
+        Assert.Empty(Lookup("alpha-feed", task: "other").GetProperty("unverified_candidates").EnumerateArray());
+        Assert.Equal(HttpStatusCode.OK, await Status(client, HttpMethod.Post,
+            "/api/v1/admin/feeds/alpha-feed/deactivate", Admin));
+        Assert.Equal("unavailable", Lookup("alpha-feed", marker).GetProperty("error").GetString());
+        context.HttpContext = null;
+    }
+
+    [Fact]
     public async Task BrowserSafeFeedCatalogIsGrantScopedPagedAndAdminCanInspectInactiveBytes()
     {
         using var host = new Host();

@@ -179,6 +179,7 @@ public sealed class McpRegistryStore(Settings settings)
             ? new NpgsqlConnection(settings.PostgresConnectionString)
             : new SqliteConnection(new SqliteConnectionStringBuilder
             {
+                Pooling = Database.UseConnectionPooling,
                 DataSource = Path.Combine(Path.GetFullPath(settings.DataDirectory), "packory.sqlite"),
                 Mode = SqliteOpenMode.ReadWriteCreate,
                 Cache = SqliteCacheMode.Shared

@@ -392,3 +392,15 @@ A null/omitted password retains the existing encrypted credential unless its con
 Unknown fields, duplicate JSON properties, invalid typed values and bodies above 64 KiB are rejected. Arguments are bounded to 32 KiB of UTF-8 JSON. Decimal literals are limited to 128 characters and must be exactly representable as a .NET decimal; rounding and nonzero underflow are rejected before credential access. Typical status codes are 400 for invalid input, 401/403 for authentication or denied execution, 404 for an unknown individual definition, 409 for stale revisions/reserved IDs, 429 with `Retry-After: 2` for a busy gate, 502 for an opaque provider failure, 503 for unavailable writer/keyring and 504 for an application deadline. Database-provider error text is never relayed to clients. A probe proves only connection and the fixed SELECT, not effective database permission safety.
 
 **MCP access:** `list_database_queries` returns only enabled named contracts granted to the caller, excluding SQL, hostnames, usernames and credentials. `run_database_query(connectorId, queryName, argumentsJson)` accepts only an approved name and a JSON-object string. Both require a cryptographically validated OIDC bearer with `packory.read`, `packory.database.read` and exact `packory_database=connector-id:queryName` claims. Wildcards, unrelated read/write tokens and an administrator scope without exact database grants do not authorize this capability. Administrative REST tests remain separate. Query results are untrusted external content.
+
+## Private build handoff
+
+The [build-v1 client and acceptance checks](build-handoff.md) use the existing private Raw routes. Cross-host acceptance and recovery require separate evidence.
+
+## Private build receipt discovery
+
+[Private build lookup](build-handoff.md#private-discovery) adds opt-in
+find_project_artifacts for an explicitly authorized OIDC reader of one
+private Raw feed. PACKORY_BUILD_DISCOVERY_ENABLED defaults to false.
+Managed feed readers use the CLI. The global catalog remains unchanged.
+Broader feed enumeration and native installation guidance remain open.

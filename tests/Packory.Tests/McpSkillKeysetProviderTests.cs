@@ -132,7 +132,7 @@ public sealed class McpSkillKeysetProviderTests
             var store = new SkillSecurityStore(settings);
             store.Initialize();
             using var database = new SqliteConnection(new SqliteConnectionStringBuilder
-                { DataSource = Path.Combine(root, "packory.sqlite") }.ToString());
+                { Pooling = false, DataSource = Path.Combine(root, "packory.sqlite") }.ToString());
             database.Open();
             Exercise(new McpSkillKeysetProvider(store), database);
         }

@@ -1923,10 +1923,13 @@ const publishHelp = {
 };
 function updatePublisherForm() {
   const kind = $('publish-kind').value;
+  $('publish-result').textContent = '';
   const manifest = kind === 'oci' && $('publish-oci-mode').value === 'manifest';
   $('publish-format-help').textContent = publishHelp[kind];
-  $('publish-feed-id-row').hidden = $('publish-feed').value !== 'private';
-  $('publish-feed-id').required = $('publish-feed').value === 'private';
+  const privateFeed = $('publish-feed').value === 'private';
+  $('publish-feed-id-row').hidden = !privateFeed;
+  $('publish-feed-id').disabled = !privateFeed;
+  $('publish-feed-id').required = privateFeed;
   $('publish-name-row').hidden = ['nuget', 'maven'].includes(kind);
   $('publish-version-row').hidden = ['nuget', 'maven'].includes(kind) || kind === 'oci' && !manifest;
   $('publish-path-row').hidden = kind !== 'maven';
@@ -1964,6 +1967,13 @@ async function nativePublish(path, options) {
   if (browser) requestHeaders['X-Packory-Csrf'] = state.sso.csrfToken;
   const response = await fetch(path, { ...options, headers: requestHeaders, credentials: 'same-origin' });
   if (!response.ok) {
+    if (response.status === 401 && browser) {
+      await loadSso();
+      if (!state.sso.enabled)
+        throw new Error('Sign-in status unavailable. Check the connection before retrying.');
+      if (!state.sso.authenticated)
+        throw new Error('Sign-in expired. Sign in again, select the file and retry.');
+    }
     let detail = '';
     try { const body = await response.json(); detail = body.error || body.detail || body.message || ''; } catch (_) { /* native protocol may return an empty body */ }
     throw new Error(`HTTP ${response.status}${detail ? ': ' + detail : ''}`);
@@ -1972,9 +1982,10 @@ async function nativePublish(path, options) {
 }
 async function publishSelectedPackage() {
   const kind = $('publish-kind').value;
-  const feedId = $('publish-feed').value === 'private' ? $('publish-feed-id').value.trim() : '';
-  if (feedId && !/^[a-z0-9][a-z0-9-]{1,62}$/.test(feedId)) throw new Error('Invalid feed ID');
-  const privateRoot = feedId ? '/feeds/' + feedId : '';
+  const privateFeed = $('publish-feed').value === 'private';
+  const feedId = privateFeed ? $('publish-feed-id').value.trim() : '';
+  if (privateFeed && !/^[a-z][a-z0-9-]{1,62}[a-z0-9]$/.test(feedId)) throw new Error('Invalid feed ID');
+  const privateRoot = privateFeed ? '/feeds/' + feedId : '';
   const name = $('publish-name').value.trim();
   const version = $('publish-version').value.trim();
   const file = $('publish-file').files[0];
@@ -2018,7 +2029,7 @@ async function publishSelectedPackage() {
       { method: 'PUT', body: JSON.stringify(document), headers: { 'Content-Type': 'application/json' } });
   } else if (kind === 'oci') {
     const repository = publishPathPart(name);
-    const root = '/v2/' + (feedId ? 'feeds/' + feedId + '/' : '') + repository;
+    const root = '/v2/' + (privateFeed ? 'feeds/' + feedId + '/' : '') + repository;
     if ($('publish-oci-mode').value === 'blob') {
       const digest = 'sha256:' + publishHex(await crypto.subtle.digest('SHA-256', await file.arrayBuffer()));
       const started = await nativePublish(root + '/blobs/uploads/', { method: 'POST' });

@@ -180,7 +180,7 @@ public sealed class McpConnectorTests
         // Simulate upgrading the earlier preview: its audit survives a deletion,
         // but the permanent-ID table did not yet exist.
         using (var metadata = new SqliteConnection(new SqliteConnectionStringBuilder
-        { DataSource = Path.Combine(Path.GetDirectoryName(host.Keyring)!, "packory.sqlite") }.ToString()))
+        { Pooling = false, DataSource = Path.Combine(Path.GetDirectoryName(host.Keyring)!, "packory.sqlite") }.ToString()))
         {
             metadata.Open();
             using var command = metadata.CreateCommand();

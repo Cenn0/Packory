@@ -163,6 +163,7 @@ public sealed class McpProtocolTests
         }
         var tools = await mcp.ListToolsAsync(cancellationToken: timeout.Token);
         Assert.Contains(tools, tool => tool.Name == "search_artifacts");
+        Assert.DoesNotContain(tools, tool => tool.Name == "find_project_artifacts");
         var resources = await mcp.ListResourcesAsync(cancellationToken: timeout.Token);
         Assert.Contains(resources, resource => resource.Uri == "packory://catalog/info");
         var templates = await mcp.ListResourceTemplatesAsync(cancellationToken: timeout.Token);
@@ -457,7 +458,7 @@ public sealed class McpProtocolTests
         // page is empty, but its opaque marker must advance after 200 checked
         // candidates rather than looping forever or skipping a later real Skill.
         using (var db = new SqliteConnection(new SqliteConnectionStringBuilder
-            { DataSource = Path.Combine(settings.DataDirectory, "packory.sqlite") }.ToString()))
+            { Pooling = false, DataSource = Path.Combine(settings.DataDirectory, "packory.sqlite") }.ToString()))
         {
             db.Open();
             using var tx = db.BeginTransaction();

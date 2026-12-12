@@ -5,6 +5,7 @@ This deliberately refuses live SQLite WAL files, symlinks and partial restores.
 External PostgreSQL and S3 installations require provider-specific backups.
 """
 import argparse
+from contextlib import closing
 import hashlib
 import importlib.util
 import json
@@ -54,7 +55,8 @@ def check_sqlite(folder: Path):
     for suffix in ("-wal", "-shm"):
         if (folder / ("packory.sqlite" + suffix)).exists():
             raise ValueError("SQLite WAL/SHM still present. Stop Packory and checkpoint SQLite first.")
-    with sqlite3.connect(f"file:{database}?mode=ro&immutable=1", uri=True) as connection:
+    # sqlite3's transaction context does not close the handle before staged rename.
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as connection:
         if connection.execute("PRAGMA quick_check").fetchone()[0] != "ok":
             raise ValueError("SQLite integrity check failed")
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
