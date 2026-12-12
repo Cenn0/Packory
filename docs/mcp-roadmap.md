@@ -92,3 +92,11 @@ Recommended next implementation order: **R2b/R3/R6 → R4/R5; Q2/Q3 → Q4/Q5 �
 - [Official C# SDK](https://github.com/modelcontextprotocol/csharp-sdk)
 - [Pinned Registry OpenAPI 2025-12-01](https://github.com/modelcontextprotocol/registry/blob/11b7b0e274d518b6f449c5ee3518a6151d9848b9/docs/reference/api/openapi.yaml)
 - [Pinned generic Registry API](https://github.com/modelcontextprotocol/registry/blob/11b7b0e274d518b6f449c5ee3518a6151d9848b9/docs/reference/api/generic-registry-api.md)
+
+## Private build receipt discovery
+
+[Private build lookup](build-handoff.md#private-discovery) adds opt-in
+find_project_artifacts for an explicitly authorized OIDC reader of one
+private Raw feed. PACKORY_BUILD_DISCOVERY_ENABLED defaults to false.
+Managed feed readers use the CLI. The global catalog remains unchanged.
+Broader feed enumeration and native installation guidance remain open.

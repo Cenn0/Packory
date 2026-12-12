@@ -25,7 +25,7 @@ public sealed class Settings
     public string PublicBaseUrl { get; set; } = "http://localhost:8080";
     public string NugetUpstreamUrl { get; set; } = "https://api.nuget.org/v3-flatcontainer/";
     public string NpmUpstreamUrl { get; set; } = "https://registry.npmjs.org/";
-    public string NugetRegistrationUrl { get; set; } = "https://api.nuget.org/v3/registration5-semver2/";
+    public string NugetRegistrationUrl { get; set; } = "https://api.nuget.org/v3/registration5-gz-semver2/";
     public bool AnonymousRead { get; set; } = true;
     // Explicit offline maintenance for controlled PostgreSQL/S3 quarantine operations.
     public bool RecoveryMaintenance { get; set; }
@@ -36,6 +36,7 @@ public sealed class Settings
     // Security enforcement never trusts the mere existence of a staged ZIP.
     public bool SkillSecurityEnforced { get; set; } = true;
     public bool McpEnabled { get; set; } = true;
+    public bool BuildDiscoveryEnabled { get; set; }
     // Independent, opt-in validation evidence: never on by default.
     public bool ValidationEnabled { get; set; }
     public string? ValidationExportDirectory { get; set; }
@@ -109,6 +110,8 @@ public sealed class Settings
         if (MaxRawFeedBytes is < 0 or > 1_099_511_627_776L ||
             MaxRawFeedArtifacts is < 0 or > 100_000_000)
             throw new InvalidOperationException("Invalid private Raw feed quota.");
+        if (BuildDiscoveryEnabled && (!McpEnabled || !OidcEnabled))
+            throw new InvalidOperationException("Private build discovery requires MCP and OIDC.");
         if (ValidationEnabled)
         {
             // Validate all operator-provided selectors before an MCP tool can be registered.

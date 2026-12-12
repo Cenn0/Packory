@@ -28,6 +28,7 @@ public sealed class SkillAiStore(Settings settings, SkillAiDeployment deployment
         if (settings.MetadataProvider == "postgresql") connection = new NpgsqlConnection(settings.PostgresConnectionString);
         else connection = new SqliteConnection(new SqliteConnectionStringBuilder
         {
+            Pooling = Database.UseConnectionPooling,
             DataSource = Path.Combine(Path.GetFullPath(settings.DataDirectory), "packory.sqlite"),
             Mode = SqliteOpenMode.ReadWriteCreate, Cache = SqliteCacheMode.Shared
         }.ToString());

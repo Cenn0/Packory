@@ -34,6 +34,24 @@ public sealed class FeedAuthorizationTests
 
     private static int? Status(IResult? result) => result is IStatusCodeHttpResult code ? code.StatusCode : null;
 
+    [Fact]
+    public void BuildLookupRequiresOptInAndExplicitReadGrantEvenForAdministrators()
+    {
+        var cfg = new Settings { OidcAuthority = Oidc.OidcAuthority, OidcAudience = Oidc.OidcAudience };
+        var caller = Principal("packory.read", "alpha-feed:read");
+        Assert.False(Access.CanDiscoverBuilds(caller, cfg, "alpha-feed"));
+        cfg.BuildDiscoveryEnabled = true;
+        Assert.True(Access.CanDiscoverBuilds(caller, cfg, "alpha-feed"));
+        Assert.False(Access.CanDiscoverBuilds(caller, cfg, "beta-feed"));
+        Assert.False(Access.CanDiscoverBuilds(Principal("packory.admin packory.read"), cfg, "alpha-feed"));
+        Assert.False(Access.CanDiscoverBuilds(Principal("packory.read", "alpha-feed:publish"), cfg, "alpha-feed"));
+        Assert.False(Access.CanDiscoverBuilds(Principal("other", "alpha-feed:read"), cfg, "alpha-feed"));
+        Assert.False(Access.CanDiscoverBuilds(null, cfg, "alpha-feed"));
+        Assert.Throws<InvalidOperationException>(() => new Settings { BuildDiscoveryEnabled = true }.Validate());
+        Assert.Equal("manifest-v1-fa9e0ab2b5f0bee59d87d267a1deb9720700d158305a952eed635f0bc8d8f56c",
+            ProjectBuildTools.Name("demo", "task-1", new string('a', 40)));
+    }
+
     [Theory]
     [InlineData("nuget")]
     [InlineData("npm")]

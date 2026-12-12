@@ -24,6 +24,7 @@ public sealed class SkillSecurityStore(Settings settings)
             Directory.CreateDirectory(settings.DataDirectory);
             connection = new SqliteConnection(new SqliteConnectionStringBuilder
             {
+                Pooling = Database.UseConnectionPooling,
                 DataSource = Path.Combine(Path.GetFullPath(settings.DataDirectory), "packory.sqlite"),
                 Mode = SqliteOpenMode.ReadWriteCreate,
                 Cache = SqliteCacheMode.Shared

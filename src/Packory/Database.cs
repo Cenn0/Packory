@@ -29,8 +29,13 @@ public sealed record OciReferrerEntry(string Digest, string MediaType, long Size
 
 public sealed class Database(Settings settings) : IPackageDatabase
 {
+    // Disposable test hosts must release file handles before removing their data directory.
+    internal static bool UseConnectionPooling =>
+        !AppContext.TryGetSwitch("Packory.DisableSqlitePooling", out var disabled) || !disabled;
+
     private readonly string _connectionString = new SqliteConnectionStringBuilder
     {
+        Pooling = Database.UseConnectionPooling,
         DataSource = Path.Combine(Path.GetFullPath(settings.DataDirectory), "packory.sqlite"),
         Mode = SqliteOpenMode.ReadWriteCreate,
         Cache = SqliteCacheMode.Shared
