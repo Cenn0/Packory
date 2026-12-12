@@ -1162,7 +1162,12 @@ $('sso-logout').addEventListener('click', () => {
   csrf.value = state.sso.csrfToken;
   form.append(csrf); document.body.append(form);
   state.sso = { enabled: state.sso.enabled, authenticated: false, role: 'none', csrfToken: null };
-  clearPrivilegedViews('Signed out. Refresh the current view to load data for another session.');
+  state.access = null;
+  updateAccessUi();
+  $('sso-login').hidden = true;
+  $('sso-logout').hidden = true;
+  $('sso-status').textContent = 'Signing out…';
+  clearPrivilegedViews('Signing out…');
   form.submit();
 });
 loadSso();
