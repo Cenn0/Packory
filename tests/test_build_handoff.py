@@ -13,7 +13,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from build_handoff import Feed, digest, exchange, manifest
+from build_handoff import Feed, digest, exchange, manifest, receipt_name
 
 
 class Handoff(unittest.TestCase):
@@ -111,11 +111,23 @@ class Handoff(unittest.TestCase):
 
         pin = json.loads(run("pin", self.spec).stdout)["manifest_sha256"]
         self.assertEqual(run("publish", self.spec, self.src, consumer=False).returncode, 0)
+        query = ["alpha-feed", "demo", "task-1", "a"*40]
+        page = json.loads(run("find", *query).stdout)
+        self.assertIn(pin, page["unverified_candidates"])
+        self.assertIsNone(page["next_cursor"])
+        self.assertNotEqual(run("find", "beta-feed", *query[1:]).returncode, 0)
+        self.assertEqual(json.loads(run("find", *query[:-1], "b"*40).stdout)["unverified_candidates"], [])
+        recovered = self.dst.with_suffix(".json")
+        self.assertNotEqual(run("resolve", *query, "--expected", "0"*64, "--output", recovered).returncode, 0)
+        self.assertFalse(recovered.exists())
+        self.assertEqual(run("resolve", *query, "--expected", pin, "--output", recovered).returncode, 0)
+        self.assertEqual(manifest(recovered), manifest(self.spec))
+        self.assertNotEqual(run("resolve", *query, "--expected", pin, "--output", recovered).returncode, 0)
         self.assertEqual(run("verify", self.spec, "--expected", pin).returncode, 0)
         self.assertNotEqual(run("fetch", self.spec, self.dst).returncode, 0)
         self.assertNotEqual(run("fetch", self.spec, self.dst, "--expected", "0"*64).returncode, 0)
         self.assertFalse(self.dst.exists())
-        self.assertEqual(run("fetch", self.spec, self.dst, "--expected", pin).returncode, 0)
+        self.assertEqual(run("fetch", recovered, self.dst, "--expected", pin).returncode, 0)
         self.assertEqual(self.dst.read_bytes(), self.src.read_bytes())
 
     def test_wrong_grant_and_revision(self):
@@ -140,6 +152,34 @@ class Handoff(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate"):
             manifest(self.spec)
 
+    def test_legacy_receipt_only_by_explicit_request(self):
+        sender = Feed(self.origin, self.doc["feed"], self.write)
+        data = self.src.read_bytes()
+        sender.request("build-sample/" + digest(data), upload=data, size=len(data))
+        _, raw = manifest(self.spec)
+        sender.request("manifest-sample/" + digest(raw), upload=raw, size=len(raw))
+        with self.assertRaisesRegex(ValueError, "404"):
+            self.fetch()
+        self.assertEqual(exchange("fetch", self.spec, self.dst, self.origin, self.read,
+                                  expected=digest(raw), legacy=True), digest(raw))
+        self.assertEqual(data, self.dst.read_bytes())
+
+    def test_paged_discovery_rechecks_feed_and_query(self):
+        feed = Feed(self.origin, "alpha-feed", self.read)
+        sender = Feed(self.origin, "alpha-feed", self.write)
+        name = receipt_name("paging", "check", "a"*40)
+        pins = []
+        for i in range(21):
+            data = str(i).encode()
+            pins.append(digest(data))
+            sender.request(name + "/" + pins[-1], upload=data, size=len(data))
+        first = feed.candidates(name)
+        self.assertEqual(first["unverified_candidates"], sorted(pins)[:20])
+        second = feed.candidates(name, first["next_cursor"])
+        self.assertEqual(second["unverified_candidates"], sorted(pins)[20:])
+        with self.assertRaisesRegex(ValueError, "400"):
+            feed.candidates(receipt_name("paging", "other", "a"*40), first["next_cursor"])
+
     def test_partial_and_conflicting_publication(self):
         sender = Feed(self.origin, self.doc["feed"], self.write)
         bad = b"x" * self.doc["size"]
@@ -149,7 +189,7 @@ class Handoff(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "404"):
             self.fetch()
         _, data = manifest(self.spec)
-        sender.request("manifest-sample/" + digest(data), upload=data, size=len(data))
+        sender.request(receipt_name("demo", "task-1", "a"*40) + "/" + digest(data), upload=data, size=len(data))
         with self.assertRaisesRegex(ValueError, "digest mismatch"):
             self.fetch()
         self.assertFalse(self.dst.exists())

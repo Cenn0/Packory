@@ -601,3 +601,11 @@ There are at most 100 active database definitions, 32 queries per definition and
 Only an active writer executes connectors. An in-flight call and a configuration mutation share a bounded gate; a successful disable/delete denies subsequent calls, while a busy operation may return 429. External effects already dispatched are not rolled back by a later local disable or lease loss. Use deployment-owned firewall/network policy if every driver connection or certificate lookup must be restricted.
 
 Back up the metadata and private keyring together, with separate secure handling for the keyring. SQLite backups naturally include the connector tables. The PostgreSQL/S3 snapshot manifest and restore verifier include the remote connector configuration/audit/ID family and the database schema/configuration/audit/ID family as complete optional groups. Partial groups, omitted identity ledgers and mismatched connector fingerprints fail verification; genuine older snapshots without connector tables remain supported. Restore tombstones as well as current definitions so deleted IDs cannot inherit old grants. Restart with outbound execution disabled, verify trusted targets and credentials, then re-enable and test approved queries. The archive never replaces the need to preserve the keyring and appropriate filesystem permissions.
+
+## Private build receipt discovery
+
+[Private build lookup](build-handoff.md#private-discovery) adds opt-in
+find_project_artifacts for an explicitly authorized OIDC reader of one
+private Raw feed. PACKORY_BUILD_DISCOVERY_ENABLED defaults to false.
+Managed feed readers use the CLI. The global catalog remains unchanged.
+Broader feed enumeration and native installation guidance remain open.

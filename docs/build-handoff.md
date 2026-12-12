@@ -64,7 +64,7 @@ one consumer command per task to avoid redundant downloads.
 
 The producer snapshots input into temporary storage and checks it before
 upload. Coordinates are build-{artifact}/{sha256} followed by
-manifest-{artifact}/{manifest_sha256}. The second digest covers UTF-8 JSON
+manifest-v1-{query_sha256}/{manifest_sha256}. The second digest covers UTF-8 JSON
 with sorted keys, compact separators and no trailing newline. A retry accepts
 an immutable conflict only after verifying the stored bytes. Partial uploads
 without a matching manifest cannot be fetched through this client.
@@ -85,3 +85,44 @@ After a Release build, run
 This exercises a disposable loopback server and synthetic feeds. Cross-host
 delivery, independent provenance review, disaster recovery and operational
 cost measurements require separate deployment evidence.
+
+## Private discovery
+
+Use a feed per authorization boundary. Project and task labels filter results
+within a feed. Every reader of a feed can see its full Raw contents. The
+query digest is SHA-256 over the ASCII string project/task/commit with two
+literal slashes and no trailing newline. The full commit is 40 lowercase hex
+characters. Project and task use the same lowercase identifiers as build-v1.
+
+```sh
+python3 scripts/build_handoff.py find sample-builds demo task-1 "$COMMIT"
+python3 scripts/build_handoff.py resolve sample-builds demo task-1 "$COMMIT" \
+    --expected "$EXPECTED_MANIFEST_SHA256" --output recovered.json
+python3 scripts/build_handoff.py fetch recovered.json output.bin \
+    --expected "$EXPECTED_MANIFEST_SHA256"
+```
+
+Discovery is optional and returns up to 20 unverified candidate digests at a
+time. Pass the returned next_cursor to find with --cursor for the next page.
+A digest from search cannot substitute for the independent task record.
+Candidates may be expired or untrusted. Resolve requires a pinned digest,
+validates the feed, project, task, commit and expiry, and creates a new file.
+For receipts published by the original client with manifest-{artifact} names,
+use fetch or verify with the original manifest, --expected and --legacy-receipt.
+They are outside the discovery index. No automatic fallback or re-publication occurs.
+
+### Optional MCP lookup
+
+Set PACKORY_BUILD_DISCOVERY_ENABLED=true only on an MCP-enabled deployment
+with OIDC configured. The existing /mcp endpoint registers the read-only
+find_project_artifacts tool. Parameters are feedId, project, task, commit
+and optional cursor. Every call requires a validated JWT with packory.read
+and an explicit packory_feed claim of the form sample-builds:read.
+Neither a general administrative role nor a publish-only grant satisfies
+this check. Managed feed tokens use the CLI over Raw, never the global MCP
+endpoint. Use the CLI for feed-only clients that should not see the global
+catalog. MCP and Raw pagination cursors are specific to their own interface.
+
+The tool returns receipt digests only. It never fetches a payload, certifies
+a run, or authorizes execution. Disable the option and restart to remove
+the tool. The CLI remains usable with exact private feed grants.

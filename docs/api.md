@@ -396,3 +396,11 @@ Unknown fields, duplicate JSON properties, invalid typed values and bodies above
 ## Private build handoff
 
 The [build-v1 client and acceptance checks](build-handoff.md) use the existing private Raw routes. Cross-host acceptance and recovery require separate evidence.
+
+## Private build receipt discovery
+
+[Private build lookup](build-handoff.md#private-discovery) adds opt-in
+find_project_artifacts for an explicitly authorized OIDC reader of one
+private Raw feed. PACKORY_BUILD_DISCOVERY_ENABLED defaults to false.
+Managed feed readers use the CLI. The global catalog remains unchanged.
+Broader feed enumeration and native installation guidance remain open.

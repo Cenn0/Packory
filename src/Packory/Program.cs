@@ -87,6 +87,8 @@ if (bool.TryParse(Environment.GetEnvironmentVariable("PACKORY_SKILL_SECURITY_ENF
     settings.SkillSecurityEnforced = skillSecurity;
 if (bool.TryParse(Environment.GetEnvironmentVariable("PACKORY_MCP_ENABLED"), out var mcpEnabled))
     settings.McpEnabled = mcpEnabled;
+if (bool.TryParse(Environment.GetEnvironmentVariable("PACKORY_BUILD_DISCOVERY_ENABLED"), out var discoverBuilds))
+    settings.BuildDiscoveryEnabled = discoverBuilds;
 if (bool.TryParse(Environment.GetEnvironmentVariable("PACKORY_VALIDATION_ENABLED"), out var validationEnabled))
     settings.ValidationEnabled = validationEnabled;
 settings.ValidationExportDirectory = Environment.GetEnvironmentVariable("PACKORY_VALIDATION_EXPORT_DIRECTORY") ?? settings.ValidationExportDirectory;
@@ -278,6 +280,8 @@ if (settings.McpEnabled)
         .WithResources<PackoryMcpResources>()
         .WithResources<McpRegistryMcpResources>()
         .WithPrompts<PackoryMcpPrompts>();
+    if (settings.BuildDiscoveryEnabled)
+        mcpBuilder.WithTools<ProjectBuildTools>();
     if (settings.ValidationEnabled)
         mcpBuilder.WithTools<PackoryValidationMcpTools>();
 }

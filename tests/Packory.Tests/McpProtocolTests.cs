@@ -163,6 +163,7 @@ public sealed class McpProtocolTests
         }
         var tools = await mcp.ListToolsAsync(cancellationToken: timeout.Token);
         Assert.Contains(tools, tool => tool.Name == "search_artifacts");
+        Assert.DoesNotContain(tools, tool => tool.Name == "find_project_artifacts");
         var resources = await mcp.ListResourcesAsync(cancellationToken: timeout.Token);
         Assert.Contains(resources, resource => resource.Uri == "packory://catalog/info");
         var templates = await mcp.ListResourceTemplatesAsync(cancellationToken: timeout.Token);

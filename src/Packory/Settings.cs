@@ -36,6 +36,7 @@ public sealed class Settings
     // Security enforcement never trusts the mere existence of a staged ZIP.
     public bool SkillSecurityEnforced { get; set; } = true;
     public bool McpEnabled { get; set; } = true;
+    public bool BuildDiscoveryEnabled { get; set; }
     // Independent, opt-in validation evidence: never on by default.
     public bool ValidationEnabled { get; set; }
     public string? ValidationExportDirectory { get; set; }
@@ -109,6 +110,8 @@ public sealed class Settings
         if (MaxRawFeedBytes is < 0 or > 1_099_511_627_776L ||
             MaxRawFeedArtifacts is < 0 or > 100_000_000)
             throw new InvalidOperationException("Invalid private Raw feed quota.");
+        if (BuildDiscoveryEnabled && (!McpEnabled || !OidcEnabled))
+            throw new InvalidOperationException("Private build discovery requires MCP and OIDC.");
         if (ValidationEnabled)
         {
             // Validate all operator-provided selectors before an MCP tool can be registered.
