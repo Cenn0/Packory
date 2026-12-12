@@ -359,3 +359,7 @@ inflation fixtures plus the native-client/profile CI must pass on the exact PR
 head before this slice is recorded as tested. This does not complete the wider
 NuGet client matrix, package signature trust, real-provider restore or release
 security review.
+
+## Private build handoff
+
+The [build-v1 client and acceptance checks](build-handoff.md) use the existing private Raw routes. Cross-host acceptance and recovery require separate evidence.

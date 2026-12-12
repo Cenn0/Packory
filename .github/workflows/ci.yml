@@ -133,6 +133,8 @@ jobs:
         run: bash scripts/smoke-raw.sh
       - name: Exercise isolated private Raw hosted feeds with real HTTP client
         run: bash scripts/smoke-feed-raw.sh
+      - name: Verify private build handoff with disposable feeds
+        run: python3 -m unittest discover -s tests -p test_build_handoff.py -v
       - name: Exercise isolated private Maven feeds with native Maven 3
         run: bash scripts/smoke-feed-maven.sh
       - name: Exercise isolated private Go feeds with native Go CLI
