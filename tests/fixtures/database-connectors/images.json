@@ -16,8 +16,10 @@
     "source": "https://github.com/MariaDB/mariadb-docker"
   },
   "sqlserver": {
-    "image": "mcr.microsoft.com/mssql/server:2022-latest@sha256:4525e3efac9f3e241cb003bb2ff2a82818b502f37e12049d788b1a9fa7e13b7f",
+    "checkedUtc": "2026-12-12",
+    "image": "mcr.microsoft.com/mssql/server@sha256:4402d880dd4c34bfa7d8705e56a86cd6c88da80a1f6bbbe741f999e76264a090",
     "publisher": "Microsoft Container Registry",
+    "sourceTag": "2022-CU27-ubuntu-22.04",
     "source": "https://learn.microsoft.com/sql/linux/quickstart-install-connect-docker"
   },
   "oracle": {
