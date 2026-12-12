@@ -87,6 +87,16 @@ public sealed class SkillSecurityStore(Settings settings)
         cmd.CommandText = cmd.CommandText.Replace("__ORDINAL__",
             db is SqliteConnection ? "BINARY" : "\"C\"");
         cmd.ExecuteNonQuery();
+        // Existing rows intentionally remain NULL, including pending and quarantined uploads.
+        if (db is SqliteConnection)
+        {
+            using var columns = Command(db, "SELECT COUNT(*) FROM pragma_table_info('skill_security_revisions') WHERE name='ai_intake_revision'");
+            if (Convert.ToInt64(columns.ExecuteScalar()) != 0) return;
+        }
+        using var migrate = Command(db, db is SqliteConnection
+            ? "ALTER TABLE skill_security_revisions ADD COLUMN ai_intake_revision BIGINT"
+            : "ALTER TABLE skill_security_revisions ADD COLUMN IF NOT EXISTS ai_intake_revision BIGINT");
+        migrate.ExecuteNonQuery();
     }
 
     private static Revision Read(DbDataReader r) => new(
@@ -243,13 +253,24 @@ public sealed class SkillSecurityStore(Settings settings)
         Get(name, version)?.State == "APPROVED";
 
     public bool TryStage(string name, string version, string description, string digest, string key,
-        string? receiptHash = null, string? receiptExpiresAt = null)
+        string? receiptHash = null, string? receiptExpiresAt = null, long? intakeRevision = null)
     {
         if ((receiptHash is null) != (receiptExpiresAt is null) ||
             (receiptHash is not null && !ArtifactDigests.ValidSha256(receiptHash)))
             throw new ArgumentException("Invalid upload receipt metadata.");
         using var db = Open();
-        using var tx = db.BeginTransaction();
+        using var tx = db is NpgsqlConnection
+            ? db.BeginTransaction(System.Data.IsolationLevel.ReadCommitted)
+            : db.BeginTransaction();
+        if (db is NpgsqlConnection)
+        {
+            // Different versions have distinct artifact locks. Serialize all intake for
+            // this name (including backfill) before the first insert becomes visible.
+            using var gate = Command(db, "SELECT pg_advisory_xact_lock(hashtext('packory.skill.intake'), hashtext(@name))",
+                ("name", name));
+            gate.Transaction = tx;
+            gate.ExecuteNonQuery();
+        }
         using var cmd = Command(db, """
             INSERT INTO skill_security_revisions
                 (name,version,description,sha256,staging_key,state,updated_at)
@@ -268,6 +289,21 @@ public sealed class SkillSecurityStore(Settings settings)
                 ("hash", receiptHash), ("expiry", receiptExpiresAt));
             receipt.Transaction = tx;
             receipt.ExecuteNonQuery();
+            if (intakeRevision is > 0)
+            {
+                // A new version of an existing name is not a new skill. Backfills
+                // have no upload receipt and can never acquire this marker.
+                using var enroll = Command(db, """
+                    UPDATE skill_security_revisions SET ai_intake_revision=@revision
+                    WHERE name=@name AND version=@version AND sha256=@digest
+                      AND NOT EXISTS (SELECT 1 FROM skill_security_revisions r
+                                      WHERE r.name=@name AND r.version<>@version)
+                      AND NOT EXISTS (SELECT 1 FROM skills s WHERE s.name=@name)
+                    """, ("revision", intakeRevision.Value), ("name", name),
+                    ("version", version), ("digest", digest));
+                enroll.Transaction = tx;
+                enroll.ExecuteNonQuery();
+            }
         }
         tx.Commit();
         return true;

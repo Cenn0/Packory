@@ -80,7 +80,7 @@ transitive dependencies and license/SBOM inventory.
 5. Optionally run **Test provider connection**, then queue a specific
    static-scanned Skill assessment from its review page. Refresh the
    assessment jobs to inspect the result. Configured automatic triggers are
-   `manual`, `suspicious` (nonzero static score or quarantine), and
+   `manual`, `new-only`, `suspicious` (nonzero static score or quarantine), and
    `always` (completed static scans awaiting review). Only `manual`
    or `always` may be paired with an enforced AI preapproval gate.
 
@@ -166,3 +166,19 @@ staging and multi-writer operation are not certified by these tests.**
 
 Packory is a public project: never commit personal email addresses, real
 operator secrets, proprietary Skill contents or production AI transcripts.
+
+## Future submissions only
+
+Use `new-only` to admit only the first direct submission of a new Skill name
+under the active AI configuration. Static review must complete first. Existing
+versions, new versions of a known name, previous pending items, old quarantines
+and backfilled packages stay outside this policy, including manual assessment
+requests for those versions. Provider connection tests remain available.
+Changing settings starts a new revision and cancels outstanding jobs. A previous
+upload cannot become eligible through a later rescan or settings change.
+This mode cannot be combined with mandatory AI approval.
+
+The single writer adds a nullable intake revision to its Skill metadata table
+on startup. Existing rows remain unmarked. Back up metadata and blobs before
+upgrading. Before rolling back, disable AI and select manual mode on the new
+version. Earlier versions do not recognize this trigger.

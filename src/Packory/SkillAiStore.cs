@@ -162,6 +162,12 @@ public sealed class SkillAiStore(Settings settings, SkillAiDeployment deployment
     }
     /// <summary>Bounded pending inventory, including revisions beyond the dashboard's first page.
     /// Any existing assessment for this policy revision suppresses automatic retries.</summary>
+    public long? NewSkillIntakeRevision()
+    {
+        var cfg = Configuration().Configuration;
+        return cfg.Enabled && cfg.Trigger == "new-only" ? cfg.Revision : null;
+    }
+
     public IReadOnlyList<SkillSecurityStore.Revision> AutomaticCandidates(int limit = 10)
     {
         lock (sync)
@@ -173,11 +179,13 @@ public sealed class SkillAiStore(Settings settings, SkillAiDeployment deployment
                 FROM skill_security_revisions r
                 WHERE r.state IN ('NEEDS_REVIEW','QUARANTINED')
                   AND (@all=1 OR r.risk_score>0 OR r.state='QUARANTINED')
+                  AND (@newOnly=0 OR r.ai_intake_revision=@revision)
                   AND NOT EXISTS (SELECT 1 FROM skill_ai_jobs j WHERE j.name=r.name AND j.version=r.version
                                   AND j.sha256=r.sha256 AND j.revision=@revision AND j.kind='assessment'
                                   AND j.scanner_commit=@scanner AND j.profile=@profile)
                 ORDER BY r.updated_at,r.name,r.version LIMIT @limit
-                """, ("all", cfg.Trigger == "always" ? 1 : 0), ("revision", cfg.Revision), ("limit", Math.Clamp(limit, 1, 25)),
+                """, ("all", cfg.Trigger is "always" or "new-only" ? 1 : 0),
+                ("newOnly", cfg.Trigger == "new-only" ? 1 : 0), ("revision", cfg.Revision), ("limit", Math.Clamp(limit, 1, 25)),
                 ("scanner", SkillAiDeployment.ScannerCommit), ("profile", SkillAiDeployment.Profile));
             using var r = cmd.ExecuteReader(); var results = new List<SkillSecurityStore.Revision>();
             while (r.Read()) results.Add(new(r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3),
@@ -196,6 +204,16 @@ public sealed class SkillAiStore(Settings settings, SkillAiDeployment deployment
             if (!config.Enabled) throw new InvalidOperationException("AI assessment is disabled.");
             if (skill is not null && skill.State is not ("NEEDS_REVIEW" or "QUARANTINED" or "APPROVED" or "REVOKED" or "PUBLISHING"))
                 throw new InvalidOperationException("A completed static scan is required first.");
+            if (skill is not null && config.Trigger == "new-only")
+            {
+                using var admitted = Command(db, """
+                    SELECT COUNT(*) FROM skill_security_revisions
+                    WHERE name=@name AND version=@version AND sha256=@digest AND ai_intake_revision=@revision
+                    """, ("name", skill.Name), ("version", skill.Version),
+                    ("digest", skill.Sha256), ("revision", config.Revision));
+                if (Convert.ToInt64(admitted.ExecuteScalar()) != 1)
+                    throw new InvalidOperationException("Upload is outside the current intake policy.");
+            }
             var dedupe = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(
                 $"{skill?.Name}\n{skill?.Version}\n{skill?.Sha256}\n{config.Revision}\n{SkillAiDeployment.ScannerCommit}\n{SkillAiDeployment.Profile}\n{(automatic ? "automatic" : requestId)}")));
             using (var existing = Command(db, $"SELECT {Columns} FROM skill_ai_jobs WHERE dedupe_key=@key", ("key", dedupe)))
