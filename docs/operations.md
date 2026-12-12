@@ -1,5 +1,14 @@
 # Operations and security guidance
 
+## NuGet registration upgrade
+
+For the official nuget.org mirror, remove any explicit override of the old
+`https://api.nuget.org/v3/registration5-semver2/` default or set
+`PACKORY_NUGET_REGISTRATION_URL` to `https://api.nuget.org/v3/registration5-gz-semver2/`.
+Check configuration files as well as environment variables. The catalog SHA-512
+fallback requires both official endpoints when the checksum sidecar is missing.
+Leave custom upstreams on their own matching registration endpoints.
+
 ## Deployment topology
 
 Deploy one Packory instance behind a TLS reverse proxy on a controlled host. The default Compose file publishes `127.0.0.1:8080:8080` and stores data in a named Docker volume. Set `PACKORY_PUBLIC_BASE_URL` to the externally reachable HTTPS origin, because it is embedded in NuGet service-index and npm download URLs. Do **not** enable untrusted forwarded header handling and do **not** put sensitive token material in checked-in examples.

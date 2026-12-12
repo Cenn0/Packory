@@ -605,6 +605,14 @@ async function nativePublisherScenario(h, origin) {
     assert.equal(await h.page.locator('#publish-feed-id').evaluate(input => input.checkValidity()), false,
       `invalid feed ID ${invalid} was accepted by the form`);
   }
+  const globalCalls = await upload('raw', false, {
+    name: 'scope-change', version: '1.0.0', media: 'application/octet-stream'
+  });
+  assert.deepEqual(globalCalls.map(call => call.pathname), ['/raw/scope-change/1.0.0']);
+  assert.equal(await h.page.locator('#publish-feed-id').isDisabled(), true);
+  await h.page.locator('#publish-feed').selectOption('private');
+  assert.equal(await h.page.locator('#publish-feed-id').isEnabled(), true);
+  assert.equal(await h.page.locator('#publish-feed-id').evaluate(input => input.checkValidity()), false);
 }
 
 async function main() {

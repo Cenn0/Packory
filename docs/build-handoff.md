@@ -23,7 +23,8 @@ No admin token is needed. The client never follows redirects.
 This synthetic shape illustrates the required fields. Replace all example
 values with independently verified inputs. Expiration uses Unix seconds.
 The example is intentionally expired. Use immutable, version-specific
-toolchain identifiers. The configuration and lock digests cover exact
+toolchain identifiers. Artifact names use 1–63 lowercase ASCII letters, digits, hyphens or underscores
+and must start and end with a letter or digit. The configuration and lock digests cover exact
 bytes agreed on by the project. The run and attempt are positive integers.
 
 ```json

@@ -48,6 +48,7 @@ def manifest(path):
     require(re.fullmatch("[a-z][a-z0-9-]{1,62}[a-z0-9]", doc["feed"]), "invalid feed")
     for key in names:
         require(re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", doc[key]), "invalid " + key)
+    require(doc["artifact"][-1].isalnum(), "invalid artifact")
     require(re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+", doc["repository"])
             and len(doc["repository"]) <= 200 and "/." not in doc["repository"], "invalid repository")
     require(re.fullmatch("[0-9a-f]{40}", doc["commit"]), "full source revision required")

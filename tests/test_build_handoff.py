@@ -92,6 +92,17 @@ class Handoff(unittest.TestCase):
     def fetch(self):
         return exchange("fetch", self.spec, self.dst, self.origin, self.read)
 
+    def test_artifact_suffix_matches_raw_coordinates(self):
+        for name in ("sample-", "sample_"):
+            with self.subTest(name=name):
+                self.spec.write_text(json.dumps({**self.doc, "artifact": name}))
+                with self.assertRaisesRegex(ValueError, "invalid artifact"):
+                    manifest(self.spec)
+        for name in ("a", "1", "sample_1", "sample-a"):
+            with self.subTest(name=name):
+                self.spec.write_text(json.dumps({**self.doc, "artifact": name}))
+                self.assertEqual(self.publish(), digest(manifest(self.spec)[1]))
+
     def test_roundtrip_retry_no_overwrite(self):
         pin = self.publish()
         self.assertEqual(self.publish(), pin)

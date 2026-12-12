@@ -1926,8 +1926,10 @@ function updatePublisherForm() {
   $('publish-result').textContent = '';
   const manifest = kind === 'oci' && $('publish-oci-mode').value === 'manifest';
   $('publish-format-help').textContent = publishHelp[kind];
-  $('publish-feed-id-row').hidden = $('publish-feed').value !== 'private';
-  $('publish-feed-id').required = $('publish-feed').value === 'private';
+  const privateFeed = $('publish-feed').value === 'private';
+  $('publish-feed-id-row').hidden = !privateFeed;
+  $('publish-feed-id').disabled = !privateFeed;
+  $('publish-feed-id').required = privateFeed;
   $('publish-name-row').hidden = ['nuget', 'maven'].includes(kind);
   $('publish-version-row').hidden = ['nuget', 'maven'].includes(kind) || kind === 'oci' && !manifest;
   $('publish-path-row').hidden = kind !== 'maven';
