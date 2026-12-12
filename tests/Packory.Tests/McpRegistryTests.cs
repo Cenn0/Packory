@@ -187,7 +187,7 @@ public sealed class McpRegistryTests
                 "publish", "Inert synthetic review", "synthetic-admin"));
             Assert.NotNull(store.Find(metadata.Name, metadata.Version));
             using (var db = new SqliteConnection(new SqliteConnectionStringBuilder
-                { DataSource = Path.Combine(data, "packory.sqlite") }.ToString()))
+                { Pooling = false, DataSource = Path.Combine(data, "packory.sqlite") }.ToString()))
             {
                 db.Open();
                 using var update = db.CreateCommand();
@@ -632,7 +632,7 @@ public sealed class McpRegistryTests
         Publish(store, "org.example/corrupt-c");
         var settings = host.Services.GetRequiredService<Settings>();
         using (var db = new SqliteConnection(new SqliteConnectionStringBuilder
-            { DataSource = Path.Combine(settings.DataDirectory, "packory.sqlite") }.ToString()))
+            { Pooling = false, DataSource = Path.Combine(settings.DataDirectory, "packory.sqlite") }.ToString()))
         {
             db.Open();
             using var update = db.CreateCommand();

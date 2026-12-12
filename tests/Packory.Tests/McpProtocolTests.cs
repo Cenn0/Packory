@@ -457,7 +457,7 @@ public sealed class McpProtocolTests
         // page is empty, but its opaque marker must advance after 200 checked
         // candidates rather than looping forever or skipping a later real Skill.
         using (var db = new SqliteConnection(new SqliteConnectionStringBuilder
-            { DataSource = Path.Combine(settings.DataDirectory, "packory.sqlite") }.ToString()))
+            { Pooling = false, DataSource = Path.Combine(settings.DataDirectory, "packory.sqlite") }.ToString()))
         {
             db.Open();
             using var tx = db.BeginTransaction();
