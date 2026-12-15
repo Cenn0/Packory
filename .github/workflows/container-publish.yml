@@ -86,6 +86,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          python3 scripts/check_container_runtime.py "$PACKORY_IMAGE:build"
           test "$(docker image inspect --format '{{.Config.User}}' "$PACKORY_IMAGE:build")" != root
           test "$(docker image inspect --format '{{.Config.User}}' "$SCANNER_IMAGE:build")" = "1654:1654"
           docker run --rm --entrypoint python "$SCANNER_IMAGE:build" \
