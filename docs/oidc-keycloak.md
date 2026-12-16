@@ -184,6 +184,10 @@ revoke an existing Packory session; revoke it at logout, restart or within
 15 minutes. No refresh-token storage, silent renewal or multiple active
 application nodes are supported by this store.
 
+Provider end-session requests include the configured browser client ID for
+validation of the registered post-logout redirect. Providers may ask the user
+to confirm sign-out because the browser session retains only an opaque ticket.
+
 ASP.NET Core Data Protection keys for OIDC correlation and CSRF are persisted
 under `PACKORY_DATA_DIRECTORY/identity-keys`. Back up and restrict this directory
 to the application identity; encrypt the volume/key store at rest. Do not

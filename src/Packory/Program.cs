@@ -213,6 +213,8 @@ if (settings.OidcEnabled)
                 },
                 OnRedirectToIdentityProviderForSignOut = context =>
                 {
+                    // Identify the browser client when redirecting without an ID token hint.
+                    context.ProtocolMessage.ClientId = context.Options.ClientId;
                     context.ProtocolMessage.PostLogoutRedirectUri = settings.Base + "/auth/signed-out";
                     return Task.CompletedTask;
                 }
