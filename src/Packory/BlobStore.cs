@@ -15,6 +15,19 @@ public class BlobStore
         Directory.CreateDirectory(_root);
     }
 
+    internal bool IsFilesystemAvailable()
+    {
+        if (!OperatingSystem.IsLinux())
+            return Directory.Exists(_root);
+        try
+        {
+            // Use the blob directory itself because it may be a separate mount from the database.
+            return new DriveInfo(_root).AvailableFreeSpace > 0;
+        }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
     private long UsedBytes() => Directory.EnumerateFiles(_root, "*", SearchOption.AllDirectories)
         .Where(file => !Path.GetFileName(file).StartsWith(".upload-", StringComparison.Ordinal) &&
                        !Path.GetFileName(file).StartsWith(".meta-", StringComparison.Ordinal))

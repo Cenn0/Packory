@@ -1636,6 +1636,31 @@ public sealed class ApiTests
     }
 
     [Fact]
+    public async Task FilesystemWriterReadinessRecoversWhenBlobDirectoryReturns()
+    {
+        using var host = new Host();
+        using var client = host.CreateClient();
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/ready")).StatusCode);
+
+        var blobs = Path.Combine(host.DataDirectory, "blobs");
+        var displacedBlobs = Path.Combine(host.DataDirectory, "blobs-displaced");
+        Directory.Move(blobs, displacedBlobs);
+        try
+        {
+            var ready = await client.GetAsync("/health/ready");
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, ready.StatusCode);
+            Assert.Contains("blob-filesystem-unavailable", await ready.Content.ReadAsStringAsync());
+            Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/live")).StatusCode);
+        }
+        finally
+        {
+            Directory.Move(displacedBlobs, blobs);
+        }
+
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/ready")).StatusCode);
+    }
+
+    [Fact]
     public async Task ReadinessDetectsHostedArtifactDeletionAfterStartup()
     {
         using var host = new Host();

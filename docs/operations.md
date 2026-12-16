@@ -200,6 +200,13 @@ before transferring ownership; active-active remains unsupported.
 
 `GET /health/live` is liveness; `GET /health/ready` checks the selected metadata and artifact providers. These endpoints are unauthenticated and intentionally show no identifiers/secrets. Logs use the standard ASP.NET Core logger.
 
+For a filesystem writer, `/health/ready` returns HTTP 503 with
+`blob-filesystem-unavailable` when the blob directory is inaccessible. On
+Linux it also checks whether the filesystem containing `data/blobs` has
+free space, including when that directory is a separate mount. Monitor
+storage headroom separately. A readiness check does not reserve space for
+an upload.
+
 Default filesystem/SQLite data layout (PostgreSQL and S3 keep their authoritative data in their configured external services):
 
 ```text
