@@ -200,6 +200,18 @@ if (settings.OidcEnabled)
             options.SignedOutCallbackPath = "/auth/signed-out";
             options.Events = new OpenIdConnectEvents
             {
+                OnRemoteFailure = context =>
+                {
+                    if (context.Failure is not AuthenticationFailureException { InnerException: null })
+                        return Task.CompletedTask;
+
+                    context.HandleResponse();
+                    context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                    context.Response.Headers.CacheControl = "no-store";
+                    context.Response.ContentType = "text/plain; charset=utf-8";
+                    return context.Response.WriteAsync("Sign-in could not be completed. Return to Packory and start sign-in again.",
+                        context.HttpContext.RequestAborted);
+                },
                 OnTicketReceived = context =>
                 {
                     if (context.Principal is { } verified)

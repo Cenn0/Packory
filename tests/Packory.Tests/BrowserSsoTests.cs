@@ -1,4 +1,9 @@
+using System.Net;
 using System.Security.Claims;
+using System.Text.Json;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Hosting;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
@@ -23,6 +28,55 @@ public sealed class BrowserSsoTests
         RequireOidcNamespaceGrants = true,
         PublicBaseUrl = "https://registry.example.invalid"
     };
+
+    private sealed class CallbackHost(Settings oidc, string dataDirectory) : WebApplicationFactory<Program>
+    {
+        protected override IHost CreateHost(IHostBuilder builder)
+        {
+            builder.ConfigureHostConfiguration(configuration => configuration.AddInMemoryCollection(
+                new Dictionary<string, string?>
+                {
+                    ["Packory:DataDirectory"] = dataDirectory,
+                    ["Packory:PublicBaseUrl"] = oidc.PublicBaseUrl,
+                    ["Packory:AnonymousRead"] = "false",
+                    ["Packory:OidcAuthority"] = oidc.OidcAuthority,
+                    ["Packory:OidcAudience"] = oidc.OidcAudience,
+                    ["Packory:OidcClientId"] = oidc.OidcClientId,
+                    ["Packory:OidcClientSecret"] = oidc.OidcClientSecret
+                }));
+            return base.CreateHost(builder);
+        }
+    }
+
+    [Fact]
+    public async Task BrowserCallbackWithoutStateReturnsGenericBadRequestWithoutSession()
+    {
+        var data = Directory.CreateTempSubdirectory("packory-oidc-callback-");
+        try
+        {
+            var oidc = Enabled();
+            using var host = new CallbackHost(oidc, data.FullName);
+            using var client = host.CreateClient(new WebApplicationFactoryClientOptions
+            {
+                BaseAddress = new Uri(oidc.PublicBaseUrl!), AllowAutoRedirect = false
+            });
+            using var incompleteCallback = new FormUrlEncodedContent([]);
+            using var rejected = await client.PostAsync("/auth/callback", incompleteCallback);
+            Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
+            Assert.True(rejected.Headers.CacheControl?.NoStore);
+            Assert.Equal("text/plain", rejected.Content.Headers.ContentType?.MediaType);
+            Assert.Contains("start sign-in again", await rejected.Content.ReadAsStringAsync());
+
+            using var session = JsonDocument.Parse(await client.GetStringAsync("/auth/session"));
+            Assert.True(session.RootElement.GetProperty("enabled").GetBoolean());
+            Assert.False(session.RootElement.GetProperty("authenticated").GetBoolean());
+            Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("/api/packages")).StatusCode);
+        }
+        finally
+        {
+            data.Delete(recursive: true);
+        }
+    }
 
     private static ClaimsPrincipal Principal(params Claim[] claims) =>
         new(new ClaimsIdentity(claims, "validated-id-token"));
