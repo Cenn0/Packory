@@ -170,7 +170,7 @@ OAuth access/refresh tokens. The UI only receives a role label and CSRF token.
 | `GET /auth/session` | `enabled`, `authenticated`, role and per-session CSRF request token; `no-store` |
 | `GET /auth/login` | Starts OIDC code + PKCE; always returns to `/`, no user-controlled redirect |
 | `/auth/callback` | Processes the provider response. Missing or invalid sign-in state or an ID token for a different audience returns HTTP 400 with instructions to start sign-in again. |
-| `POST /auth/logout` | Requires the CSRF form token; signs out the local cookie and attempts provider end-session |
+| `POST /auth/logout` | Validates CSRF and removes the local session. The dashboard sends `X-Packory-Browser: 1` and `X-Packory-Csrf` and receives the server-generated navigation URL. A form POST with the CSRF token receives the regular redirect response. |
 | `/api/*` | Cookies only with `X-Packory-Browser: 1`; unsafe methods additionally validate `X-Packory-Csrf` |
 | `/mcp`, native registry routes | Unchanged Bearer/static-token authentication; cookies are rejected as privilege sources |
 
@@ -188,6 +188,14 @@ application nodes are supported by this store.
 Provider end-session requests include the configured browser client ID for
 validation of the registered post-logout redirect. Providers may ask the user
 to confirm sign-out because the browser session retains only an opaque ticket.
+
+Set `PACKORY_OIDC_POST_LOGOUT_REDIRECT_ENABLED=false` when the configured
+provider requires an ID token hint for post-logout redirection, as in Authentik
+2026.8.0. Packory then requests provider logout without a return address.
+Select the Authentik provider's `default-invalidation-flow` when signing out
+must also end that browser's Authentik session. The default provider-only flow
+retains the Authentik session. The dashboard navigates to the provider only
+after a same-origin logout POST has completed. [Authentik logout flows](https://docs.goauthentik.io/add-secure-apps/flows-stages/stages/user_logout)
 
 ASP.NET Core Data Protection keys for OIDC correlation and CSRF are persisted
 under `PACKORY_DATA_DIRECTORY/identity-keys`. Back up and restrict this directory

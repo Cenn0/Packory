@@ -1152,15 +1152,9 @@ async function refreshTokenAccess() {
   if (activeRoute === 'databases') await loadDatabases();
 }
 $('sso-login').addEventListener('click', () => window.location.assign('/auth/login'));
-$('sso-logout').addEventListener('click', () => {
+$('sso-logout').addEventListener('click', async () => {
   if (!state.sso.authenticated || !state.sso.csrfToken) return;
-  // A regular navigation (not fetch) permits a provider end-session redirect.
-  const form = document.createElement('form');
-  form.method = 'POST'; form.action = '/auth/logout'; form.hidden = true;
-  const csrf = document.createElement('input');
-  csrf.type = 'hidden'; csrf.name = '__RequestVerificationToken';
-  csrf.value = state.sso.csrfToken;
-  form.append(csrf); document.body.append(form);
+  const csrf = state.sso.csrfToken;
   state.sso = { enabled: state.sso.enabled, authenticated: false, role: 'none', csrfToken: null };
   state.access = null;
   updateAccessUi();
@@ -1168,7 +1162,22 @@ $('sso-logout').addEventListener('click', () => {
   $('sso-logout').hidden = true;
   $('sso-status').textContent = 'Signing out…';
   clearPrivilegedViews('Signing out…');
-  form.submit();
+  try {
+    const response = await fetch('/auth/logout', {
+      method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+      headers: { 'X-Packory-Browser': '1', 'X-Packory-Csrf': csrf },
+    });
+    if (response.status === 401) { window.location.assign('/'); return; }
+    if (!response.ok) throw new Error('Logout failed');
+    const { redirect } = await response.json();
+    const target = redirect === '/' ? new URL('/', window.location.origin) : new URL(redirect);
+    if (redirect !== '/' && (target.protocol !== 'https:' || target.username || target.password))
+      throw new Error('Invalid logout destination');
+    window.location.assign(target.href);
+  } catch {
+    await loadSso();
+    $('feedback').textContent = 'Could not complete sign-out. Check the current sign-in status.';
+  }
 });
 loadSso();
 

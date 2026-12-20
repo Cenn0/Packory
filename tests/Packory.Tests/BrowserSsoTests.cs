@@ -47,7 +47,8 @@ public sealed class BrowserSsoTests
                     ["Packory:OidcAuthority"] = oidc.OidcAuthority,
                     ["Packory:OidcAudience"] = oidc.OidcAudience,
                     ["Packory:OidcClientId"] = oidc.OidcClientId,
-                    ["Packory:OidcClientSecret"] = oidc.OidcClientSecret
+                    ["Packory:OidcClientSecret"] = oidc.OidcClientSecret,
+                    ["Packory:OidcPostLogoutRedirectEnabled"] = oidc.OidcPostLogoutRedirectEnabled.ToString()
                 }));
             return base.CreateHost(builder);
         }
@@ -83,13 +84,16 @@ public sealed class BrowserSsoTests
         }
     }
 
-    [Fact]
-    public async Task ProviderLogoutIdentifiesBrowserClientWithoutRetainingAnIdToken()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ProviderLogoutIdentifiesBrowserClientWithoutRetainingAnIdToken(bool postLogoutRedirect)
     {
         var data = Directory.CreateTempSubdirectory("packory-oidc-logout-");
         try
         {
             var oidc = Enabled();
+            oidc.OidcPostLogoutRedirectEnabled = postLogoutRedirect;
             var endSession = oidc.OidcAuthority + "/logout";
             using var host = new CallbackHost(oidc, data.FullName);
             using var configured = host.WithWebHostBuilder(builder => builder.ConfigureTestServices(
@@ -116,7 +120,10 @@ public sealed class BrowserSsoTests
             var parameters = QueryHelpers.ParseQuery(redirect.Query);
             Assert.True(parameters.TryGetValue("client_id", out var clientId), "Provider logout omitted client_id.");
             Assert.Equal(oidc.OidcClientId, clientId.ToString());
-            Assert.Equal(oidc.PublicBaseUrl + "/auth/signed-out", parameters["post_logout_redirect_uri"].ToString());
+            if (postLogoutRedirect)
+                Assert.Equal(oidc.PublicBaseUrl + "/auth/signed-out", parameters["post_logout_redirect_uri"].ToString());
+            else
+                Assert.False(parameters.ContainsKey("post_logout_redirect_uri"));
             Assert.False(parameters.ContainsKey("id_token_hint"));
             Assert.False(parameters.ContainsKey("client_secret"));
         }

@@ -794,27 +794,43 @@ async function main() {
       assert.equal(put.csrfHeader, 'synthetic-csrf-token');
       assert.equal(put.authorization, '', 'browser session must not synthesize bearer tokens');
     });
-    await scenario('logout clears privilege UI while the provider redirect starts', call => {
+    await scenario('logout uses a same-origin POST before navigating to the provider', call => {
       if (call.kind === 'session')
         return { enabled: true, authenticated: true, role: 'admin', csrfToken: 'synthetic-csrf-token' };
       return defaultReply(call);
     }, async h => {
       await h.text('sso-status', 'Signed in · admin');
       await h.page.locator('#nav-publish').waitFor({ state: 'visible' });
-      await h.page.evaluate(() => {
-        HTMLFormElement.prototype.submit = function () {
-          window.__logoutSubmission = { action: this.getAttribute('action'), method: this.method,
-            csrf: this.querySelector('input[name="__RequestVerificationToken"]').value };
-        };
+      const release = deferred();
+      const provider = 'https://identity.example.invalid/end-session';
+      await h.page.route(provider, route => route.fulfill({ contentType: 'text/html', body: '<title>Provider logout</title>' }));
+      await h.page.route(assets.origin + '/auth/logout', async route => {
+        await release.promise;
+        await route.fulfill({ json: { redirect: provider } });
       });
-      await h.page.locator('#sso-logout').click();
-      assert.equal(await h.page.locator('#sso-status').textContent(), 'Signing out…');
-      assert.equal(await h.page.locator('#nav-publish').isVisible(), false);
-      assert.equal(await h.page.locator('#nav-reviews').isVisible(), false);
-      assert.equal(await h.page.locator('#sso-logout').isVisible(), false);
-      assert.equal(await h.page.locator('#sso-login').isVisible(), false);
-      assert.deepEqual(await h.page.evaluate(() => window.__logoutSubmission),
-        { action: '/auth/logout', method: 'post', csrf: 'synthetic-csrf-token' });
+      try {
+        const [request] = await Promise.all([
+          h.page.waitForRequest(assets.origin + '/auth/logout'),
+          h.page.locator('#sso-logout').click(),
+        ]);
+        assert.equal(request.method(), 'POST');
+        assert.equal(request.isNavigationRequest(), false);
+        assert.equal(request.headers()['x-packory-browser'], '1');
+        assert.equal(request.headers()['x-packory-csrf'], 'synthetic-csrf-token');
+        assert.equal(request.headers().authorization, undefined);
+        assert.equal(await h.page.locator('#sso-status').textContent(), 'Signing out…');
+        assert.equal(await h.page.locator('#nav-publish').isVisible(), false);
+        assert.equal(await h.page.locator('#nav-reviews').isVisible(), false);
+        assert.equal(await h.page.locator('#sso-logout').isVisible(), false);
+        assert.equal(await h.page.locator('#sso-login').isVisible(), false);
+        await h.healthy();
+        const arrived = h.page.waitForURL(provider);
+        release.resolve();
+        await arrived;
+        assert.equal(await h.page.title(), 'Provider logout');
+      } finally {
+        release.resolve();
+      }
     });
     await scenario('native web publisher wire contracts', call => {
       if (call.kind === 'session')
