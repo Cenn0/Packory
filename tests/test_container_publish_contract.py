@@ -82,6 +82,34 @@ class ImagePublicationContractTests(unittest.TestCase):
         self.assertIn("NOT independently approved production releases", section)
         self.assertIn("container-delivery-${{ env.SOURCE_SHA }}", WORKFLOW)
 
+    def test_attestation_inputs_come_from_both_verified_exact_revision_manifests(self):
+        publication = step_block("Publish SHA and main tags to GitHub Container Registry")
+        verifier = publication.index("scripts/verify_container_delivery.py")
+        digest_output = publication.index("printf 'app_digest=%s")
+        proof_complete = publication.index('echo "delivery_verified=true"')
+        self.assertLess(verifier, digest_output)
+        self.assertLess(digest_output, proof_complete)
+        self.assertIn('.image == $image and .sourceSha == $sha', publication)
+        self.assertIn("=~ ^sha256:[0-9a-f]{64}$", publication)
+
+    def test_attestations_use_a_separate_job_with_exact_oidc_source(self):
+        publish, attest = WORKFLOW.split("\n  attest:\n", 1)
+        self.assertNotIn("id-token: write", publish)
+        self.assertNotIn("attestations: write", publish)
+        self.assertNotIn("packages: write", attest)
+        self.assertNotIn("actions/checkout", attest)
+        self.assertIn("needs: publish", attest)
+        self.assertIn("needs.publish.outputs.delivery_verified == 'true'", attest)
+        self.assertIn("github.sha == github.event.workflow_run.head_sha", attest)
+        self.assertIn("github.ref == 'refs/heads/main'", attest)
+        self.assertIn("id-token: write", attest)
+        self.assertIn("attestations: write", attest)
+        self.assertEqual(attest.count("push-to-registry: false"), 2)
+        self.assertEqual(attest.count("actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6"), 2)
+        for service, output in (("packory", "app_digest"), ("packory-skillspector", "scanner_digest")):
+            self.assertIn("subject-name: ghcr.io/cenn0/" + service + "\n", attest)
+            self.assertIn("subject-digest: ${{ needs.publish.outputs." + output + " }}", attest)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -111,6 +111,31 @@ account credentials. It does not extract or execute images. The separate CI
 container build/runtime smoke and the qualified release gates remain necessary.
 See the [OCI Distribution pull contract](https://github.com/opencontainers/distribution-spec/blob/v1.1.1/spec.md#pull).
 
+### Publisher provenance for the two commit-specific images
+
+After both anonymous byte read-backs succeed, a dedicated job requests GitHub
+build-provenance attestations for the two resolved manifest digests. The job
+requires the workflow's OIDC source commit and the verified build commit to
+agree. It uses GitHub's attestation store and has permissions for OIDC and
+attestation creation. The build and registry publication job has a separate
+permission set.
+
+To check a development image, use the digest from the delivery report, an
+approved workflow revision and the full source SHA. For example:
+
+```bash
+gh attestation verify oci://ghcr.io/cenn0/packory@sha256:<MANIFEST_DIGEST> \
+  --repo Cenn0/Packory --source-ref refs/heads/main --source-digest <SOURCE_SHA> \
+  --signer-workflow Cenn0/Packory/.github/workflows/container-publish.yml \
+  --signer-digest <WORKFLOW_REVISION>
+```
+
+Verify the SkillSpector digest with the same constraints. Use the certificate's
+run invocation URI to tie both results to the intended GitHub run attempt.
+For public production releases, retain the separate acceptance in
+[release gates](release-gates.md).
+[GitHub CLI attestation verification](https://cli.github.com/manual/gh_attestation_verify)
+
 - Images: [Packory](https://github.com/Cenn0/Packory/pkgs/container/packory)
   and [SkillSpector](https://github.com/Cenn0/Packory/pkgs/container/packory-skillspector)
 - Pipeline: [Publish main container images](../.github/workflows/container-publish.yml)
