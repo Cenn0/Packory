@@ -5,8 +5,13 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Hosting;
 using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.OpenIdConnect;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.IdentityModel.Protocols;
+using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using Packory;
 using Xunit;
 
@@ -71,6 +76,49 @@ public sealed class BrowserSsoTests
             Assert.True(session.RootElement.GetProperty("enabled").GetBoolean());
             Assert.False(session.RootElement.GetProperty("authenticated").GetBoolean());
             Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("/api/packages")).StatusCode);
+        }
+        finally
+        {
+            data.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ProviderLogoutIdentifiesBrowserClientWithoutRetainingAnIdToken()
+    {
+        var data = Directory.CreateTempSubdirectory("packory-oidc-logout-");
+        try
+        {
+            var oidc = Enabled();
+            var endSession = oidc.OidcAuthority + "/logout";
+            using var host = new CallbackHost(oidc, data.FullName);
+            using var configured = host.WithWebHostBuilder(builder => builder.ConfigureTestServices(
+                services => services.Configure<OpenIdConnectOptions>(BrowserSso.OidcScheme, options =>
+                {
+                    var metadata = new OpenIdConnectConfiguration
+                    {
+                        Issuer = oidc.OidcAuthority,
+                        EndSessionEndpoint = endSession
+                    };
+                    options.ConfigurationManager = new StaticConfigurationManager<OpenIdConnectConfiguration>(metadata);
+                })));
+            using var scope = configured.Services.CreateScope();
+            var context = new DefaultHttpContext { RequestServices = scope.ServiceProvider };
+            context.Request.Scheme = "https";
+            context.Request.Host = new HostString("backend.example.invalid");
+            context.Request.Path = "/auth/logout";
+
+            await context.SignOutAsync(BrowserSso.OidcScheme, new AuthenticationProperties { RedirectUri = "/" });
+
+            Assert.Equal(StatusCodes.Status302Found, context.Response.StatusCode);
+            var redirect = new Uri(context.Response.Headers.Location.ToString());
+            Assert.Equal(endSession, redirect.GetLeftPart(UriPartial.Path));
+            var parameters = QueryHelpers.ParseQuery(redirect.Query);
+            Assert.True(parameters.TryGetValue("client_id", out var clientId), "Provider logout omitted client_id.");
+            Assert.Equal(oidc.OidcClientId, clientId.ToString());
+            Assert.Equal(oidc.PublicBaseUrl + "/auth/signed-out", parameters["post_logout_redirect_uri"].ToString());
+            Assert.False(parameters.ContainsKey("id_token_hint"));
+            Assert.False(parameters.ContainsKey("client_secret"));
         }
         finally
         {
