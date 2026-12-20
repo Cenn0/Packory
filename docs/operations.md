@@ -236,6 +236,10 @@ local blob root; when reached, new writes fail HTTP 507 **before publication**.
 The accounting is serialized inside a single Packory process; multiple processes,
 external writers and S3 object stores are outside this guarantee. Bound the HTTP
 upload limit independently; temporary in-flight files still consume disk space.
+On the filesystem provider, blob writes rejected by Linux for exhausted
+space or quota, or by Windows for a full disk, also return HTTP 507.
+Readiness is a point-in-time check. An in-progress upload can exhaust
+the remaining space after a ready response.
 
 Administrators may invoke `POST /api/admin/cache/mutable/evict` with their token
 to drop only re-fetchable **npm packument** and **NuGet registration** cache files.

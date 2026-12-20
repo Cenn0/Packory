@@ -7,11 +7,13 @@ public class BlobStore
 {
     private readonly string _root;
     private readonly long _capacity;
+    private readonly bool _filesystemProvider;
     private readonly SemaphoreSlim _publishGate = new(1, 1);
     public BlobStore(Settings settings)
     {
         _root = Path.Combine(Path.GetFullPath(settings.DataDirectory), "blobs");
         _capacity = settings.MaxBlobStorageBytes;
+        _filesystemProvider = settings.BlobProvider == "filesystem";
         Directory.CreateDirectory(_root);
     }
 
@@ -94,13 +96,20 @@ public class BlobStore
         return File.Exists(path) ? path : null;
     }
 
-    public virtual async Task<bool> PutAsync(string key, Stream input, long maxBytes, CancellationToken ct)
+    public virtual Task<bool> PutAsync(string key, Stream input, long maxBytes, CancellationToken ct) =>
+        WriteAsync(key, input, maxBytes, overwrite: false, ct);
+
+    public virtual async Task ReplaceAsync(string key, Stream input, long maxBytes, CancellationToken ct) =>
+        await WriteAsync(key, input, maxBytes, overwrite: true, ct);
+
+    private async Task<bool> WriteAsync(string key, Stream input, long maxBytes, bool overwrite, CancellationToken ct)
     {
         var path = PathFor(key);
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        var tmp = Path.Combine(_root, $".upload-{Guid.NewGuid():N}.tmp");
+        var stage = overwrite ? "meta" : "upload";
+        var tmp = Path.Combine(_root, $".{stage}-{Guid.NewGuid():N}.tmp");
         try
         {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             await using (var writer = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, true))
             {
                 var buffer = ArrayPool<byte>.Shared.Rent(81920);
@@ -118,35 +127,18 @@ public class BlobStore
                 }
                 finally { ArrayPool<byte>.Shared.Return(buffer); }
             }
-            try { await PublishWithCapacityAsync(tmp, path, overwrite: false, ct); return true; }
-            catch (IOException) when (File.Exists(path)) { return false; }
+            try { await PublishWithCapacityAsync(tmp, path, overwrite, ct); return true; }
+            catch (IOException error) when (!overwrite && !IsCapacityFailure(error) && File.Exists(path)) { return false; }
         }
+        catch (IOException error) when (IsCapacityFailure(error))
+        { throw new StorageQuotaExceededException(error); }
         finally { if (File.Exists(tmp)) File.Delete(tmp); }
     }
 
-    public virtual async Task ReplaceAsync(string key, Stream input, long maxBytes, CancellationToken ct)
-    {
-        var path = PathFor(key);
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        var tmp = Path.Combine(_root, $".meta-{Guid.NewGuid():N}.tmp");
-        try
-        {
-            await using (var output = File.Create(tmp))
-            {
-                var buffer = new byte[81920];
-                long total = 0;
-                int count;
-                while ((count = await input.ReadAsync(buffer, ct)) > 0)
-                {
-                    total += count;
-                    if (total > maxBytes) throw new PayloadTooLargeException();
-                    await output.WriteAsync(buffer.AsMemory(0, count), ct);
-                }
-            }
-            await PublishWithCapacityAsync(tmp, path, overwrite: true, ct);
-        }
-        finally { if (File.Exists(tmp)) File.Delete(tmp); }
-    }
+    // .NET uses native errno on Linux and HRESULT_FROM_WIN32 on Windows.
+    private bool IsCapacityFailure(IOException error) => _filesystemProvider &&
+        ((OperatingSystem.IsLinux() && error.HResult is 28 or 122) || // ENOSPC, EDQUOT
+         (OperatingSystem.IsWindows() && unchecked((uint)error.HResult) is 0x80070070 or 0x80070027)); // disk full
 
     public static async Task<byte[]> ReadBoundedAsync(Stream stream, long maxBytes, CancellationToken ct)
     {
@@ -165,4 +157,9 @@ public class BlobStore
 }
 
 public sealed class PayloadTooLargeException : Exception { }
-public sealed class StorageQuotaExceededException : Exception { }
+public sealed class StorageQuotaExceededException : Exception
+{
+    public StorageQuotaExceededException() { }
+
+    public StorageQuotaExceededException(IOException cause) : base("Blob filesystem capacity exceeded.", cause) { }
+}
