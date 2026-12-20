@@ -202,7 +202,8 @@ if (settings.OidcEnabled)
             {
                 OnRemoteFailure = context =>
                 {
-                    if (context.Failure is not AuthenticationFailureException { InnerException: null })
+                    if (context.Failure is not (SecurityTokenInvalidAudienceException or
+                        AuthenticationFailureException { InnerException: null or SecurityTokenInvalidAudienceException }))
                         return Task.CompletedTask;
 
                     context.HandleResponse();

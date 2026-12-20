@@ -169,7 +169,7 @@ OAuth access/refresh tokens. The UI only receives a role label and CSRF token.
 | --- | --- |
 | `GET /auth/session` | `enabled`, `authenticated`, role and per-session CSRF request token; `no-store` |
 | `GET /auth/login` | Starts OIDC code + PKCE; always returns to `/`, no user-controlled redirect |
-| `/auth/callback` | Processes the provider response. Missing or invalid sign-in state returns HTTP 400 with instructions to start sign-in again. |
+| `/auth/callback` | Processes the provider response. Missing or invalid sign-in state or an ID token for a different audience returns HTTP 400 with instructions to start sign-in again. |
 | `POST /auth/logout` | Requires the CSRF form token; signs out the local cookie and attempts provider end-session |
 | `/api/*` | Cookies only with `X-Packory-Browser: 1`; unsafe methods additionally validate `X-Packory-Csrf` |
 | `/mcp`, native registry routes | Unchanged Bearer/static-token authentication; cookies are rejected as privilege sources |
