@@ -150,6 +150,7 @@ jobs:
               | sha256sum | awk '{print "sha256:" $1}'
           }
 
+          declare -A uploaded_digests
           # Stage compressed blobs locally and retain the same manifest digest on upload.
           for image in "$PACKORY_IMAGE" "$SCANNER_IMAGE"; do
             name="${image##*/}"
@@ -162,14 +163,16 @@ jobs:
             copy_image "SHA upload for $name" --preserve-digests --dest-tls-verify=true \
               --dest-authfile "$auth_file" --digestfile "$publish_root/$name.digest" \
               "oci:$layout:publish" "docker://$image:sha-$SOURCE_SHA"
+            uploaded_digest="$(cat "$publish_root/$name.digest")"
+            [[ "$uploaded_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            uploaded_digests["$image"]="$uploaded_digest"
             rm -rf -- "$layout"
           done
+          readonly uploaded_digests
 
           # Both named SHA tags must return the published manifest and source revision.
           for image in "$PACKORY_IMAGE" "$SCANNER_IMAGE"; do
-            name="${image##*/}"
-            expected_digest="$(cat "$publish_root/$name.digest")"
-            [[ "$expected_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            expected_digest="${uploaded_digests[$image]}"
             test "$(registry_manifest_digest "$image:sha-$SOURCE_SHA")" = "$expected_digest"
             docker pull "$image:sha-$SOURCE_SHA" >/dev/null
             actual_revision="$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image:sha-$SOURCE_SHA")"
@@ -180,7 +183,9 @@ jobs:
           # A credential-free reader independently hashes both complete images.
           # Do this before moving either mutable tag; a failed pull leaves main unchanged.
           env -u GHCR_TOKEN -u DOCKER_CONFIG python3 scripts/verify_container_delivery.py \
-            --sha "$SOURCE_SHA" --output "$RUNNER_TEMP/container-delivery.json"
+            --sha "$SOURCE_SHA" --output "$RUNNER_TEMP/container-delivery.json" \
+            --expected-packory-manifest "${uploaded_digests[$PACKORY_IMAGE]}" \
+            --expected-scanner-manifest "${uploaded_digests[$SCANNER_IMAGE]}"
           echo "delivery_verified=true" >> "$GITHUB_OUTPUT"
 
           # Check again before moving the mutable main tags. These two image
@@ -192,9 +197,8 @@ jobs:
             exit 0
           fi
           for image in "$PACKORY_IMAGE" "$SCANNER_IMAGE"; do
-            name="${image##*/}"
-            expected_digest="$(cat "$publish_root/$name.digest")"
-            copy_image "main promotion for $name" --preserve-digests --src-tls-verify=true --dest-tls-verify=true \
+            expected_digest="${uploaded_digests[$image]}"
+            copy_image "main promotion for ${image##*/}" --preserve-digests --src-tls-verify=true --dest-tls-verify=true \
               --src-authfile "$auth_file" --dest-authfile "$auth_file" \
               "docker://$image@$expected_digest" "docker://$image:main"
             test "$(registry_manifest_digest "$image:main")" = "$expected_digest"

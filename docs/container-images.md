@@ -86,7 +86,9 @@ access to that package. Verify each package's visibility separately: a public
 Git repository does **not** guarantee anonymous pulls from an existing
 private GHCR package. The workflow performs authenticated SHA-tag read-back,
 then requires **anonymous delivery of both complete images** before moving
-either `main` tag. A credential-free Python OCI reader retrieves each manifest,
+either `main` tag. The workflow supplies the uploaded manifest digest for each
+image, so an anonymously observed replacement blocks promotion even if it
+carries the same revision label. A credential-free Python OCI reader retrieves each manifest,
 config and every compressed layer directly from GHCR and hashes the received
 bytes against the exact descriptors. Local Docker layer caches cannot satisfy
 this check. It verifies the expected source/revision labels and the declared
