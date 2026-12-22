@@ -26,6 +26,10 @@ jobs:
       github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    outputs:
+      delivery_verified: ${{ steps.publication.outputs.delivery_verified }}
+      app_digest: ${{ steps.publication.outputs.app_digest }}
+      scanner_digest: ${{ steps.publication.outputs.scanner_digest }}
     permissions:
       contents: read
       actions: read
@@ -186,6 +190,8 @@ jobs:
             --sha "$SOURCE_SHA" --output "$RUNNER_TEMP/container-delivery.json" \
             --expected-packory-manifest "${uploaded_digests[$PACKORY_IMAGE]}" \
             --expected-scanner-manifest "${uploaded_digests[$SCANNER_IMAGE]}"
+          printf 'app_digest=%s\nscanner_digest=%s\n' \
+            "${uploaded_digests[$PACKORY_IMAGE]}" "${uploaded_digests[$SCANNER_IMAGE]}" >> "$GITHUB_OUTPUT"
           echo "delivery_verified=true" >> "$GITHUB_OUTPUT"
 
           # Check again before moving the mutable main tags. These two image
@@ -215,3 +221,31 @@ jobs:
           path: ${{ runner.temp }}/container-delivery.json
           if-no-files-found: error
           retention-days: 30
+
+  attest:
+    needs: publish
+    # workflow_run uses the default branch for its own source identity. Attest
+    # only when that identity matches the exact commit used to build both images.
+    if: >-
+      needs.publish.outputs.delivery_verified == 'true' &&
+      github.ref == 'refs/heads/main' &&
+      github.sha == github.event.workflow_run.head_sha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Record Packory publisher provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ghcr.io/cenn0/packory
+          subject-digest: ${{ needs.publish.outputs.app_digest }}
+          push-to-registry: false
+      - name: Record SkillSpector publisher provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ghcr.io/cenn0/packory-skillspector
+          subject-digest: ${{ needs.publish.outputs.scanner_digest }}
+          push-to-registry: false
