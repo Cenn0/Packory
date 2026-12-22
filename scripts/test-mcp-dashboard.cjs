@@ -127,7 +127,8 @@ function classify(url, request) {
   if (pathname === '/auth/session') kind = 'session';
   else if (pathname === '/api/auth/capabilities') kind = 'capabilities';
   else if (pathname === '/api/packages') kind = 'catalog';
-  else if (pathname === '/api/skills') kind = 'skills';
+  else if (pathname === '/api/skills') kind = request.method() === 'POST' ? 'skill-import' : 'skills';
+  else if (pathname === '/api/skills/review-status') kind = 'skill-receipt';
   else if (pathname === '/api/security/skills') kind = 'security';
   else if (pathname === '/api/security/status') kind = 'security-status';
   else if (pathname === '/api/admin/tokens') kind = 'managed-tokens';
@@ -162,7 +163,7 @@ function classify(url, request) {
     browserHeader: request.headers()['x-packory-browser'] || '',
     csrfHeader: request.headers()['x-packory-csrf'] || '',
     rawBody: request.postData(),
-    body: ['POST', 'PUT'].includes(request.method()) ? request.postDataJSON() : null };
+    body: ['POST', 'PUT'].includes(request.method()) && kind !== 'skill-import' ? request.postDataJSON() : null };
 }
 
 async function serveAssets() {
@@ -794,13 +795,18 @@ async function main() {
       assert.equal(put.csrfHeader, 'synthetic-csrf-token');
       assert.equal(put.authorization, '', 'browser session must not synthesize bearer tokens');
     });
-    await scenario('logout uses a same-origin POST before navigating to the provider', call => {
+    await scenario('logout uses a same-origin POST and discards a pending skill receipt', call => {
       if (call.kind === 'session')
         return { enabled: true, authenticated: true, role: 'admin', csrfToken: 'synthetic-csrf-token' };
+      if (call.kind === 'skill-import')
+        return { name: 'previous-import', version: '1.0.0', status: 'QUEUED', reviewReceipt: archiveDigest };
       return defaultReply(call);
     }, async h => {
       await h.text('sso-status', 'Signed in · admin');
       await h.page.locator('#nav-publish').waitFor({ state: 'visible' });
+      const oldImport = h.holdNext('skill-import');
+      await h.page.locator('#upload').dispatchEvent('submit', { bubbles: true, cancelable: true });
+      await oldImport.seen;
       const release = deferred();
       const provider = 'https://identity.example.invalid/end-session';
       await h.page.route(provider, route => route.fulfill({ contentType: 'text/html', body: '<title>Provider logout</title>' }));
@@ -823,6 +829,9 @@ async function main() {
         assert.equal(await h.page.locator('#nav-reviews').isVisible(), false);
         assert.equal(await h.page.locator('#sso-logout').isVisible(), false);
         assert.equal(await h.page.locator('#sso-login').isVisible(), false);
+        await oldImport.release();
+        assert.equal(await h.page.locator('#upload-result').textContent(), '');
+        assert.equal(await h.page.locator('#publisher-review-receipt').inputValue(), '');
         await h.healthy();
         const arrived = h.page.waitForURL(provider);
         release.resolve();
@@ -831,6 +840,51 @@ async function main() {
       } finally {
         release.resolve();
       }
+    });
+    let publisherCsrf = 'synthetic-csrf-first-session';
+    await scenario('a refreshed same-role session discards previous publisher answers', call => {
+      if (call.kind === 'session')
+        return { enabled: true, authenticated: true, role: 'admin', csrfToken: publisherCsrf };
+      if (call.kind === 'skill-import') {
+        const previous = call.csrfHeader === 'synthetic-csrf-first-session';
+        return { name: previous ? 'previous-import' : 'current-import', version: '1.0.0',
+          status: 'QUEUED', reviewReceipt: previous ? archiveDigest : fileDigest };
+      }
+      if (call.kind === 'skill-receipt')
+        return { name: 'previous-review', version: '1.0.0', state: 'QUEUED', sha256: archiveDigest, history: [] };
+      return defaultReply(call);
+    }, async h => {
+      await h.text('sso-status', 'Signed in · admin');
+      await h.page.locator('#nav-publish').waitFor({ state: 'visible' });
+      const form = h.page.locator('#upload');
+      const receipt = h.page.locator('#publisher-review-receipt');
+      const submit = form.locator('button[type="submit"]');
+      const oldImport = h.holdNext('skill-import');
+      const oldReview = h.holdNext('skill-receipt');
+      await form.dispatchEvent('submit', { bubbles: true, cancelable: true });
+      await oldImport.seen;
+      await receipt.fill(archiveDigest);
+      await h.page.locator('#publisher-review-form').dispatchEvent('submit', { bubbles: true, cancelable: true });
+      await oldReview.seen;
+
+      publisherCsrf = 'synthetic-csrf-second-session';
+      await h.page.evaluate(() => loadSso());
+      assert.equal(await receipt.inputValue(), '');
+      await receipt.fill(archiveDigest);
+      const currentImport = h.holdNext('skill-import');
+      await form.dispatchEvent('submit', { bubbles: true, cancelable: true });
+      assert.equal((await currentImport.seen).csrfHeader, publisherCsrf);
+
+      await oldImport.release();
+      await oldReview.release();
+      assert.equal(await h.page.locator('#upload-result').locator('input').count(), 0);
+      assert.equal(await h.page.locator('#publisher-review-result').textContent(), '');
+      assert.equal(await submit.isDisabled(), true);
+      await currentImport.release();
+      await h.drained();
+      await h.text('upload-result', 'Queued current-import@1.0.0');
+      assert.equal(await receipt.inputValue(), fileDigest);
+      assert.equal(await submit.isDisabled(), false);
     });
     await scenario('native web publisher wire contracts', call => {
       if (call.kind === 'session')

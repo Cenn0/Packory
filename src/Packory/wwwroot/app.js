@@ -13,6 +13,7 @@ function updateAccessUi() {
 let catalogRequest = 0, securityRequest = 0, securityDetailRequest = 0;
 const catalogView = { nextOffset: null, count: 0, query: '', kind: '' };
 let accessRequest = 0;
+let receiptGeneration = 0;
 let qualityRequest = 0;
 let feedDetailRequest = 0, activityRequest = 0, auditRequest = 0, auditCursor = null;
 let pendingRequest = 0, integrityRequest = 0, integrityNextOffset = null, maintenanceStatus = null;
@@ -173,11 +174,15 @@ $('search').addEventListener('input', () => { clearTimeout(debounce); debounce =
 $('upload').addEventListener('submit', async event => {
   event.preventDefault();
   const formElement = event.currentTarget;
-  const button = formElement.querySelector('button'); button.disabled = true;
+  const button = formElement.querySelector('button');
+  if (!canWrite() || button.disabled) return;
+  const generation = receiptGeneration;
+  button.disabled = true;
   $('upload-result').textContent = 'Importing…';
   try {
     const form = new FormData(formElement);
     const response = await request('/api/skills', { method: 'POST', body: form });
+    if (generation !== receiptGeneration) return;
     formElement.reset();
     $('upload-result').replaceChildren(element('span', response.status === 'QUEUED'
       ? 'Queued ' + response.name + '@' + response.version + ' for scanning and approval.'
@@ -193,19 +198,24 @@ $('upload').addEventListener('submit', async event => {
       $('upload-result').append(' Copy the private 90-day receipt now; it is not shown again. ', secret, copy);
       $('publisher-review-receipt').value = response.reviewReceipt;
     }
-    await load(); await loadSecurity();
-  } catch (error) { $('upload-result').textContent = `Import failed: ${error.message}`; }
-  finally { button.disabled = false; }
+    await load();
+    if (generation === receiptGeneration) await loadSecurity();
+  } catch (error) {
+    if (generation === receiptGeneration) $('upload-result').textContent = `Import failed: ${error.message}`;
+  } finally {
+    if (generation === receiptGeneration) button.disabled = false;
+  }
 });
 $('publisher-review-form').addEventListener('submit', async event => {
   event.preventDefault();
+  const generation = receiptGeneration;
   const receipt = $('publisher-review-receipt').value.trim();
   const target = $('publisher-review-result'); target.replaceChildren();
   if (!/^[a-f0-9]{64}$/.test(receipt)) { target.append(element('p', 'Enter the exact 64-character review receipt.')); return; }
   target.append(element('p', 'Loading the matching revision…', 'muted'));
   try {
     const result = await request('/api/skills/review-status', { headers: { 'X-Packory-Review-Receipt': receipt } });
-    if ($('publisher-review-receipt').value.trim() !== receipt) return;
+    if (generation !== receiptGeneration || $('publisher-review-receipt').value.trim() !== receipt) return;
     target.replaceChildren(element('h3', result.name + '@' + result.version),
       element('p', 'State: ' + securityStateLabel(result.state) + ' · SHA-256: ' + result.sha256),
       element('p', 'Scanner score: ' + (result.riskScore ?? 'unavailable') +
@@ -215,7 +225,7 @@ $('publisher-review-form').addEventListener('submit', async event => {
       if (event.to === 'DECLINED' || event.to === 'REVOKED')
         target.append(element('p', event.to + ' · ' + event.reason, 'policy-note'));
   } catch (error) {
-    if ($('publisher-review-receipt').value.trim() === receipt)
+    if (generation === receiptGeneration && $('publisher-review-receipt').value.trim() === receipt)
       target.replaceChildren(element('p', 'Review status unavailable: ' + error.message));
   }
 });
@@ -1082,6 +1092,8 @@ loadSkillAi();
 // Keep browser credentials only in HttpOnly server-managed cookies; do not
 // place ID/access/refresh tokens in localStorage, URLs, or client-side state.
 async function loadSso() {
+  // A refreshed session can belong to a different login with the same role.
+  clearPublisherReceipts();
   try {
     const response = await fetch('/auth/session', { credentials: 'same-origin', cache: 'no-store' });
     if (!response.ok) throw new Error('Session endpoint unavailable');
@@ -1277,6 +1289,12 @@ function clearActivityView() {
   $('integrity-more').hidden = true; $('cache-evict').hidden = true;
   $('audit-more').hidden = true; $('audit-more').disabled = false;
 }
+function clearPublisherReceipts() {
+  receiptGeneration++;
+  $('upload').querySelector('button').disabled = false;
+  $('upload-result').replaceChildren(); $('publisher-review-receipt').value = '';
+  $('publisher-review-result').replaceChildren();
+}
 function clearPrivilegedViews(message = 'Credentials changed. Refresh the current view to load data for the current access.') {
   catalogRequest++; securityRequest++; securityDetailRequest++;
   managedTokenView.requestId++; managedTokenView.nextOffset = null; managedTokenView.count = 0;
@@ -1285,8 +1303,7 @@ function clearPrivilegedViews(message = 'Credentials changed. Refresh the curren
   modelView.nextOffset = null; modelAdminView.nextOffset = null;
   $('models-table').replaceChildren(); $('model-admin-table').replaceChildren();
   $('model-stage-panel').hidden = true; $('model-admin-panel').hidden = true;
-  $('upload-result').replaceChildren(); $('publisher-review-receipt').value = '';
-  $('publisher-review-result').replaceChildren();
+  clearPublisherReceipts();
   closeInlineDetails(); securityView.items = []; securityView.nextOffset = null;
   catalogView.nextOffset = null; catalogView.count = 0;
   $('security-more').hidden = true; $('catalog-more').hidden = true;
