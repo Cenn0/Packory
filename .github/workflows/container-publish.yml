@@ -122,29 +122,64 @@ jobs:
             echo "Superseded by a newer main commit; skipping image publication." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          command -v skopeo >/dev/null
+          umask 077
+          publish_root="$(mktemp -d "$RUNNER_TEMP/packory-image-publish.XXXXXX")"
+          trap 'rm -rf -- "$publish_root"' EXIT
+          export DOCKER_CONFIG="$publish_root/docker"
+          mkdir "$DOCKER_CONFIG"
+          auth_file="$DOCKER_CONFIG/config.json"
+          printf '%s\n' "$GHCR_TOKEN" | skopeo login --authfile "$auth_file" --tls-verify=true \
+            --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+
+          copy_image() {
+            local phase="$1"
+            shift
+            local log="$publish_root/skopeo.log"
+            if ! skopeo copy --quiet "$@" >"$log" 2>&1; then
+              echo "OCI image copy failed during $phase." >&2
+              if grep -Eiq 'unknown blob|blob unknown' "$log"; then
+                echo "Registry reported an unknown blob." >&2
+              fi
+              return 1
+            fi
+          }
+
+          registry_manifest_digest() {
+            skopeo inspect --authfile "$auth_file" --tls-verify=true --raw "docker://$1" \
+              | sha256sum | awk '{print "sha256:" $1}'
+          }
+
+          # Stage compressed blobs locally and retain the same manifest digest on upload.
           for image in "$PACKORY_IMAGE" "$SCANNER_IMAGE"; do
-            docker tag "$image:build" "$image:sha-$SOURCE_SHA"
-            docker push "$image:sha-$SOURCE_SHA"
+            name="${image##*/}"
+            archive="$publish_root/$name.tar"
+            layout="$publish_root/$name.oci"
+            docker image save --output "$archive" "$image:build"
+            copy_image "OCI staging for $name" --format oci --dest-compress-format gzip \
+              "docker-archive:$archive" "oci:$layout:publish"
+            rm -- "$archive"
+            copy_image "SHA upload for $name" --preserve-digests --dest-tls-verify=true \
+              --dest-authfile "$auth_file" --digestfile "$publish_root/$name.digest" \
+              "oci:$layout:publish" "docker://$image:sha-$SOURCE_SHA"
+            rm -rf -- "$layout"
           done
 
-          # Both named SHA tags must be retrievable under registry credentials
-          # and must carry the exact source revision that passed CI.
+          # Both named SHA tags must return the published manifest and source revision.
           for image in "$PACKORY_IMAGE" "$SCANNER_IMAGE"; do
+            name="${image##*/}"
+            expected_digest="$(cat "$publish_root/$name.digest")"
+            [[ "$expected_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            test "$(registry_manifest_digest "$image:sha-$SOURCE_SHA")" = "$expected_digest"
             docker pull "$image:sha-$SOURCE_SHA" >/dev/null
             actual_revision="$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image:sha-$SOURCE_SHA")"
             test "$actual_revision" = "$SOURCE_SHA"
-            image_digest="$(docker image inspect --format '{{ index .RepoDigests 0 }}' "$image:sha-$SOURCE_SHA")"
-            case "$image_digest" in
-              "$image@sha256:"*) ;;
-              *) echo "Digest read-back failed for published SHA image." >&2; exit 1 ;;
-            esac
-            echo "- Registry-authenticated SHA image read-back: $image_digest" >> "$GITHUB_STEP_SUMMARY"
+            echo "- Registry-authenticated SHA image read-back: $image@$expected_digest" >> "$GITHUB_STEP_SUMMARY"
           done
 
           # A credential-free reader independently hashes both complete images.
           # Do this before moving either mutable tag; a failed pull leaves main unchanged.
-          env -u GHCR_TOKEN python3 scripts/verify_container_delivery.py \
+          env -u GHCR_TOKEN -u DOCKER_CONFIG python3 scripts/verify_container_delivery.py \
             --sha "$SOURCE_SHA" --output "$RUNNER_TEMP/container-delivery.json"
           echo "delivery_verified=true" >> "$GITHUB_OUTPUT"
 
@@ -157,8 +192,12 @@ jobs:
             exit 0
           fi
           for image in "$PACKORY_IMAGE" "$SCANNER_IMAGE"; do
-            docker tag "$image:build" "$image:main"
-            docker push "$image:main"
+            name="${image##*/}"
+            expected_digest="$(cat "$publish_root/$name.digest")"
+            copy_image "main promotion for $name" --preserve-digests --src-tls-verify=true --dest-tls-verify=true \
+              --src-authfile "$auth_file" --dest-authfile "$auth_file" \
+              "docker://$image@$expected_digest" "docker://$image:main"
+            test "$(registry_manifest_digest "$image:main")" = "$expected_digest"
             echo "- Published \`$image:main\` and \`$image:sha-$SOURCE_SHA\`" >> "$GITHUB_STEP_SUMMARY"
           done
           echo 'Anonymous delivery of both complete SHA images verified; see container-delivery evidence.' >> "$GITHUB_STEP_SUMMARY"

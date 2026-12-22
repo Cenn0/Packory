@@ -47,9 +47,24 @@ class ImagePublicationContractTests(unittest.TestCase):
         section = step_block("Publish SHA and main tags to GitHub Container Registry")
         self.assertIn('docker pull "$image:sha-$SOURCE_SHA"', section)
         self.assertIn('test "$actual_revision" = "$SOURCE_SHA"', section)
-        self.assertIn("image_digest=", section)
+        self.assertIn('test "$(registry_manifest_digest "$image:sha-$SOURCE_SHA")" = "$expected_digest"', section)
         self.assertLess(section.index("Registry-authenticated SHA image read-back"),
-                        section.index('docker tag "$image:build" "$image:main"'))
+                        section.index('copy_image "main promotion for $name"'))
+
+    def test_prepared_oci_manifest_is_used_for_both_remote_tags(self):
+        section = step_block("Publish SHA and main tags to GitHub Container Registry")
+        for phrase in (
+            'skopeo login --authfile "$auth_file" --tls-verify=true',
+            'docker image save --output "$archive" "$image:build"',
+            'copy_image "OCI staging for $name" --format oci --dest-compress-format gzip',
+            'copy_image "SHA upload for $name" --preserve-digests --dest-tls-verify=true',
+            '--dest-authfile "$auth_file" --digestfile "$publish_root/$name.digest"',
+            'copy_image "main promotion for $name" --preserve-digests --src-tls-verify=true --dest-tls-verify=true',
+            '"docker://$image@$expected_digest" "docker://$image:main"',
+            'test "$(registry_manifest_digest "$image:main")" = "$expected_digest"',
+        ):
+            self.assertIn(phrase, section)
+        self.assertNotIn("docker push", section)
 
     def test_github_summary_never_executes_markdown_as_shell_commands(self):
         section = step_block("Publish SHA and main tags to GitHub Container Registry")
@@ -71,14 +86,14 @@ class ImagePublicationContractTests(unittest.TestCase):
         # A later tag-promotion failure still preserves a completed byte proof.
         self.assertLess(section.index('exit 0'), section.index(marker))
         self.assertLess(section.index('scripts/verify_container_delivery.py'), section.index(marker))
-        self.assertLess(section.index(marker), section.index('docker tag "$image:build" "$image:main"'))
+        self.assertLess(section.index(marker), section.index('copy_image "main promotion for $name"'))
         self.assertIn("if-no-files-found: error", evidence)
 
     def test_full_anonymous_delivery_is_required_before_moving_mutable_tags(self):
         section = step_block("Publish SHA and main tags to GitHub Container Registry")
-        self.assertIn('env -u GHCR_TOKEN python3 scripts/verify_container_delivery.py', section)
+        self.assertIn('env -u GHCR_TOKEN -u DOCKER_CONFIG python3 scripts/verify_container_delivery.py', section)
         self.assertLess(section.index('scripts/verify_container_delivery.py'),
-                        section.index('docker tag "$image:build" "$image:main"'))
+                        section.index('copy_image "main promotion for $name"'))
         self.assertIn("NOT independently approved production releases", section)
         self.assertIn("container-delivery-${{ env.SOURCE_SHA }}", WORKFLOW)
 
