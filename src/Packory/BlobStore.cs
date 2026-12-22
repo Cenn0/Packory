@@ -1,5 +1,5 @@
-using System.Runtime.InteropServices;
 using System.Buffers;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 
 namespace Packory;
@@ -20,23 +20,30 @@ public class BlobStore
 
     internal bool IsFilesystemAvailable()
     {
+        if (!Directory.Exists(_root))
+            return false;
         if (!OperatingSystem.IsLinux())
-            return Directory.Exists(_root);
+            return true;
         try
         {
-            // The blob directory can be a separate mount from the database.
-            if (RuntimeInformation.ProcessArchitecture is Architecture.X64 or Architecture.Arm64)
+            try
             {
-                try
+                // Check effective write and directory search access without creating a health probe file.
+                if (CheckAccess(CurrentWorkingDirectory, _root, WriteAndSearchAccess, UseEffectiveIdentities) != 0)
+                    return false;
+
+                // The blob directory can be a separate mount from the database.
+                if (RuntimeInformation.ProcessArchitecture is Architecture.X64 or Architecture.Arm64)
                 {
                     return StatVfs(_root, out var stats) == 0 &&
+                           (stats.MountFlags & ReadOnlyMountFlag) == 0 &&
                            stats.AvailableBlocks > 0 &&
                            (stats.TotalInodes is 0 or ulong.MaxValue || stats.AvailableInodes > 0);
                 }
-                catch (Exception error) when (error is DllNotFoundException or EntryPointNotFoundException)
-                {
-                    // Preserve the byte check on Linux runtimes without this libc entry point.
-                }
+            }
+            catch (Exception error) when (error is DllNotFoundException or EntryPointNotFoundException)
+            {
+                // Preserve the byte check on Linux runtimes without these libc entry points.
             }
 
             return new DriveInfo(_root).AvailableFreeSpace > 0;
@@ -45,6 +52,15 @@ public class BlobStore
         catch (UnauthorizedAccessException) { return false; }
     }
 
+    private const int CurrentWorkingDirectory = -100; // AT_FDCWD
+    private const int WriteAndSearchAccess = 2 | 1; // W_OK | X_OK
+    private const int UseEffectiveIdentities = 0x200; // AT_EACCESS
+    private const ulong ReadOnlyMountFlag = 1; // ST_RDONLY
+
+    [DllImport("libc", EntryPoint = "faccessat")]
+    private static extern int CheckAccess(int directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string path,
+        int mode, int flags);
+
     // glibc and musl Linux x64/arm64 statvfs layout. Only fields used by readiness are mapped.
     [StructLayout(LayoutKind.Explicit, Size = 112)]
     private struct LinuxFilesystemStats
@@ -52,6 +68,7 @@ public class BlobStore
         [FieldOffset(32)] public ulong AvailableBlocks;
         [FieldOffset(40)] public ulong TotalInodes;
         [FieldOffset(56)] public ulong AvailableInodes;
+        [FieldOffset(72)] public ulong MountFlags;
     }
 
     [DllImport("libc", EntryPoint = "statvfs")]

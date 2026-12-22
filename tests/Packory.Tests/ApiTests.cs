@@ -1635,8 +1635,10 @@ public sealed class ApiTests
         Assert.Equal(0, Volatile.Read(ref calledUpstream));
     }
 
-    [Fact]
-    public async Task FilesystemWriterReadinessRecoversWhenBlobDirectoryReturns()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FilesystemWriterReadinessRecoversWhenBlobDirectoryReturns(bool replaceWithFile)
     {
         using var host = new Host();
         using var client = host.CreateClient();
@@ -1647,6 +1649,8 @@ public sealed class ApiTests
         Directory.Move(blobs, displacedBlobs);
         try
         {
+            if (replaceWithFile) await File.WriteAllTextAsync(blobs, "not a directory");
+
             var ready = await client.GetAsync("/health/ready");
             Assert.Equal(HttpStatusCode.ServiceUnavailable, ready.StatusCode);
             Assert.Contains("blob-filesystem-unavailable", await ready.Content.ReadAsStringAsync());
@@ -1654,6 +1658,7 @@ public sealed class ApiTests
         }
         finally
         {
+            if (replaceWithFile) File.Delete(blobs);
             Directory.Move(displacedBlobs, blobs);
         }
 
