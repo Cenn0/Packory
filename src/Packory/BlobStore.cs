@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Buffers;
 using System.Security.Cryptography;
 
@@ -23,12 +24,38 @@ public class BlobStore
             return Directory.Exists(_root);
         try
         {
-            // Use the blob directory itself because it may be a separate mount from the database.
+            // The blob directory can be a separate mount from the database.
+            if (RuntimeInformation.ProcessArchitecture is Architecture.X64 or Architecture.Arm64)
+            {
+                try
+                {
+                    return StatVfs(_root, out var stats) == 0 &&
+                           stats.AvailableBlocks > 0 &&
+                           (stats.TotalInodes is 0 or ulong.MaxValue || stats.AvailableInodes > 0);
+                }
+                catch (Exception error) when (error is DllNotFoundException or EntryPointNotFoundException)
+                {
+                    // Preserve the byte check on Linux runtimes without this libc entry point.
+                }
+            }
+
             return new DriveInfo(_root).AvailableFreeSpace > 0;
         }
         catch (IOException) { return false; }
         catch (UnauthorizedAccessException) { return false; }
     }
+
+    // glibc and musl Linux x64/arm64 statvfs layout. Only fields used by readiness are mapped.
+    [StructLayout(LayoutKind.Explicit, Size = 112)]
+    private struct LinuxFilesystemStats
+    {
+        [FieldOffset(32)] public ulong AvailableBlocks;
+        [FieldOffset(40)] public ulong TotalInodes;
+        [FieldOffset(56)] public ulong AvailableInodes;
+    }
+
+    [DllImport("libc", EntryPoint = "statvfs")]
+    private static extern int StatVfs([MarshalAs(UnmanagedType.LPUTF8Str)] string path, out LinuxFilesystemStats stats);
 
     private long UsedBytes() => Directory.EnumerateFiles(_root, "*", SearchOption.AllDirectories)
         .Where(file => !Path.GetFileName(file).StartsWith(".upload-", StringComparison.Ordinal) &&

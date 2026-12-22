@@ -203,8 +203,9 @@ before transferring ownership; active-active remains unsupported.
 
 For a filesystem writer, `/health/ready` returns HTTP 503 with
 `blob-filesystem-unavailable` when the blob directory is inaccessible. On
-Linux it also checks whether the filesystem containing `data/blobs` has
-free space, including when that directory is a separate mount. Monitor
+Linux it also checks the filesystem containing `data/blobs` for space,
+including when that directory is a separate mount. On Linux x64 and arm64,
+it also checks for free inodes when the filesystem reports an inode limit. Monitor
 storage headroom separately. A readiness check does not reserve space for
 an upload.
 
