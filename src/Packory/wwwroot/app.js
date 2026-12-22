@@ -13,6 +13,8 @@ function updateAccessUi() {
 let catalogRequest = 0, securityRequest = 0, securityDetailRequest = 0;
 const catalogView = { nextOffset: null, count: 0, query: '', kind: '' };
 let accessRequest = 0;
+let receiptGeneration = 0;
+let sessionRefreshRequest = 0, sessionTransition = null;
 let qualityRequest = 0;
 let feedDetailRequest = 0, activityRequest = 0, auditRequest = 0, auditCursor = null;
 let pendingRequest = 0, integrityRequest = 0, integrityNextOffset = null, maintenanceStatus = null;
@@ -173,11 +175,15 @@ $('search').addEventListener('input', () => { clearTimeout(debounce); debounce =
 $('upload').addEventListener('submit', async event => {
   event.preventDefault();
   const formElement = event.currentTarget;
-  const button = formElement.querySelector('button'); button.disabled = true;
+  const button = formElement.querySelector('button');
+  if (sessionTransition || !canWrite() || button.disabled) return;
+  const generation = receiptGeneration;
+  button.disabled = true;
   $('upload-result').textContent = 'Importing…';
   try {
     const form = new FormData(formElement);
     const response = await request('/api/skills', { method: 'POST', body: form });
+    if (generation !== receiptGeneration) return;
     formElement.reset();
     $('upload-result').replaceChildren(element('span', response.status === 'QUEUED'
       ? 'Queued ' + response.name + '@' + response.version + ' for scanning and approval.'
@@ -193,19 +199,25 @@ $('upload').addEventListener('submit', async event => {
       $('upload-result').append(' Copy the private 90-day receipt now; it is not shown again. ', secret, copy);
       $('publisher-review-receipt').value = response.reviewReceipt;
     }
-    await load(); await loadSecurity();
-  } catch (error) { $('upload-result').textContent = `Import failed: ${error.message}`; }
-  finally { button.disabled = false; }
+    await load();
+    if (generation === receiptGeneration) await loadSecurity();
+  } catch (error) {
+    if (generation === receiptGeneration) $('upload-result').textContent = `Import failed: ${error.message}`;
+  } finally {
+    if (generation === receiptGeneration) button.disabled = false;
+  }
 });
 $('publisher-review-form').addEventListener('submit', async event => {
   event.preventDefault();
+  if (sessionTransition) return;
+  const generation = receiptGeneration;
   const receipt = $('publisher-review-receipt').value.trim();
   const target = $('publisher-review-result'); target.replaceChildren();
   if (!/^[a-f0-9]{64}$/.test(receipt)) { target.append(element('p', 'Enter the exact 64-character review receipt.')); return; }
   target.append(element('p', 'Loading the matching revision…', 'muted'));
   try {
     const result = await request('/api/skills/review-status', { headers: { 'X-Packory-Review-Receipt': receipt } });
-    if ($('publisher-review-receipt').value.trim() !== receipt) return;
+    if (generation !== receiptGeneration || $('publisher-review-receipt').value.trim() !== receipt) return;
     target.replaceChildren(element('h3', result.name + '@' + result.version),
       element('p', 'State: ' + securityStateLabel(result.state) + ' · SHA-256: ' + result.sha256),
       element('p', 'Scanner score: ' + (result.riskScore ?? 'unavailable') +
@@ -215,7 +227,7 @@ $('publisher-review-form').addEventListener('submit', async event => {
       if (event.to === 'DECLINED' || event.to === 'REVOKED')
         target.append(element('p', event.to + ' · ' + event.reason, 'policy-note'));
   } catch (error) {
-    if ($('publisher-review-receipt').value.trim() === receipt)
+    if (generation === receiptGeneration && $('publisher-review-receipt').value.trim() === receipt)
       target.replaceChildren(element('p', 'Review status unavailable: ' + error.message));
   }
 });
@@ -1082,10 +1094,16 @@ loadSkillAi();
 // Keep browser credentials only in HttpOnly server-managed cookies; do not
 // place ID/access/refresh tokens in localStorage, URLs, or client-side state.
 async function loadSso() {
+  if (sessionTransition === 'logout') return;
+  const requestId = ++sessionRefreshRequest;
+  sessionTransition = 'refresh';
+  // A refreshed session can belong to a different login with the same role.
+  clearPublisherReceipts();
   try {
     const response = await fetch('/auth/session', { credentials: 'same-origin', cache: 'no-store' });
     if (!response.ok) throw new Error('Session endpoint unavailable');
     const session = await response.json();
+    if (requestId !== sessionRefreshRequest) return;
     const nextSso = { enabled: !!session.enabled, authenticated: !!session.authenticated,
       role: session.role || 'none', csrfToken: session.csrfToken || null };
     const identityChanged = state.sso.enabled !== nextSso.enabled ||
@@ -1098,6 +1116,7 @@ async function loadSso() {
     if (nextSso.authenticated) state.access = null;
     updateAccessUi();
     if (identityChanged) clearPrivilegedViews('Sign-in state changed. Refresh the current view to load data for this session.');
+    else clearPublisherReceipts();
     $('access-description').textContent = nextSso.authenticated
       ? 'Signed in with SSO. Dashboard actions use this session; no API token is required.'
       : nextSso.enabled
@@ -1114,6 +1133,7 @@ async function loadSso() {
     if (activeRoute === 'connectors') await loadConnectors();
     if (activeRoute === 'databases') await loadDatabases();
   } catch (_) {
+    if (requestId !== sessionRefreshRequest) return;
     state.sso = { enabled: false, authenticated: false, role: 'none', csrfToken: null };
     $('api-token-fallback').hidden = false;
     updateAccessUi();
@@ -1121,6 +1141,11 @@ async function loadSso() {
     $('access-description').textContent = 'Browser sign-in status is unavailable. API tokens remain supported and are held in page memory only.';
     $('sso-status').textContent = 'SSO status unavailable; API tokens remain supported';
     await loadManagedTokens();
+  } finally {
+    if (requestId === sessionRefreshRequest) {
+      sessionTransition = null;
+      updatePublisherReceiptControls();
+    }
   }
 }
 async function refreshTokenAccess() {
@@ -1152,18 +1177,35 @@ async function refreshTokenAccess() {
   if (activeRoute === 'databases') await loadDatabases();
 }
 $('sso-login').addEventListener('click', () => window.location.assign('/auth/login'));
-$('sso-logout').addEventListener('click', () => {
+$('sso-logout').addEventListener('click', async () => {
   if (!state.sso.authenticated || !state.sso.csrfToken) return;
-  // A regular navigation (not fetch) permits a provider end-session redirect.
-  const form = document.createElement('form');
-  form.method = 'POST'; form.action = '/auth/logout'; form.hidden = true;
-  const csrf = document.createElement('input');
-  csrf.type = 'hidden'; csrf.name = '__RequestVerificationToken';
-  csrf.value = state.sso.csrfToken;
-  form.append(csrf); document.body.append(form);
+  const csrf = state.sso.csrfToken;
+  sessionRefreshRequest++;
+  sessionTransition = 'logout';
   state.sso = { enabled: state.sso.enabled, authenticated: false, role: 'none', csrfToken: null };
-  clearPrivilegedViews('Signed out. Refresh the current view to load data for another session.');
-  form.submit();
+  state.access = null;
+  updateAccessUi();
+  $('sso-login').hidden = true;
+  $('sso-logout').hidden = true;
+  $('sso-status').textContent = 'Signing out…';
+  clearPrivilegedViews('Signing out…');
+  try {
+    const response = await fetch('/auth/logout', {
+      method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+      headers: { 'X-Packory-Browser': '1', 'X-Packory-Csrf': csrf },
+    });
+    if (response.status === 401) { window.location.assign('/'); return; }
+    if (!response.ok) throw new Error('Logout failed');
+    const { redirect } = await response.json();
+    const target = redirect === '/' ? new URL('/', window.location.origin) : new URL(redirect);
+    if (redirect !== '/' && (target.protocol !== 'https:' || target.username || target.password))
+      throw new Error('Invalid logout destination');
+    window.location.assign(target.href);
+  } catch {
+    sessionTransition = null;
+    await loadSso();
+    $('feedback').textContent = 'Could not complete sign-out. Check the current sign-in status.';
+  }
 });
 loadSso();
 
@@ -1263,6 +1305,17 @@ function clearActivityView() {
   $('integrity-more').hidden = true; $('cache-evict').hidden = true;
   $('audit-more').hidden = true; $('audit-more').disabled = false;
 }
+function updatePublisherReceiptControls() {
+  const disabled = sessionTransition !== null;
+  $('upload').querySelector('button').disabled = disabled;
+  $('publisher-review-form').querySelector('button').disabled = disabled;
+}
+function clearPublisherReceipts() {
+  receiptGeneration++;
+  updatePublisherReceiptControls();
+  $('upload-result').replaceChildren(); $('publisher-review-receipt').value = '';
+  $('publisher-review-result').replaceChildren();
+}
 function clearPrivilegedViews(message = 'Credentials changed. Refresh the current view to load data for the current access.') {
   catalogRequest++; securityRequest++; securityDetailRequest++;
   managedTokenView.requestId++; managedTokenView.nextOffset = null; managedTokenView.count = 0;
@@ -1271,8 +1324,7 @@ function clearPrivilegedViews(message = 'Credentials changed. Refresh the curren
   modelView.nextOffset = null; modelAdminView.nextOffset = null;
   $('models-table').replaceChildren(); $('model-admin-table').replaceChildren();
   $('model-stage-panel').hidden = true; $('model-admin-panel').hidden = true;
-  $('upload-result').replaceChildren(); $('publisher-review-receipt').value = '';
-  $('publisher-review-result').replaceChildren();
+  clearPublisherReceipts();
   closeInlineDetails(); securityView.items = []; securityView.nextOffset = null;
   catalogView.nextOffset = null; catalogView.count = 0;
   $('security-more').hidden = true; $('catalog-more').hidden = true;
@@ -1962,12 +2014,13 @@ function publishPathPart(value) {
   }).join('/');
 }
 async function nativePublish(path, options) {
+  const generation = receiptGeneration;
   const browser = state.sso.authenticated;
   const requestHeaders = { ...headers(), ...(options.headers || {}) };
   if (browser) requestHeaders['X-Packory-Csrf'] = state.sso.csrfToken;
   const response = await fetch(path, { ...options, headers: requestHeaders, credentials: 'same-origin' });
   if (!response.ok) {
-    if (response.status === 401 && browser) {
+    if (response.status === 401 && browser && generation === receiptGeneration && !sessionTransition) {
       await loadSso();
       if (!state.sso.enabled)
         throw new Error('Sign-in status unavailable. Check the connection before retrying.');
@@ -2050,7 +2103,7 @@ async function publishSelectedPackage() {
   return 'Published through the native ' + kind + ' endpoint. Verify the exact revision in Catalog or its private feed.';
 }
 $('native-publish-form').addEventListener('submit', async event => {
-  event.preventDefault(); if (!canWrite()) return;
+  event.preventDefault(); if (sessionTransition || !canWrite()) return;
   const submit = $('publish-submit'); submit.disabled = true; $('publish-result').textContent = 'Uploading and validating…';
   try { $('publish-result').textContent = await publishSelectedPackage(); }
   catch (error) { $('publish-result').textContent = 'Publication failed: ' + error.message; }

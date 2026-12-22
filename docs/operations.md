@@ -43,6 +43,7 @@ Deploy one Packory instance behind a TLS reverse proxy on a controlled host. The
 | `PACKORY_OIDC_CLIENT_ID` | *(unset)* | Optional confidential web-client ID for browser code + PKCE |
 | `PACKORY_OIDC_CLIENT_SECRET_FILE` | *(unset)* | Secret file, operator-mounted (or use `PACKORY_OIDC_CLIENT_SECRET`) |
 | `PACKORY_OIDC_WEB_SCOPE` | *(unset)* | Optional custom browser-client scope for role claims; request only a scope assigned to this OIDC provider |
+| `PACKORY_OIDC_POST_LOGOUT_REDIRECT_ENABLED` | `true` | Include the registered Packory return address in the provider logout request. Set to `false` for providers such as Authentik 2026.8.0 that require an ID token hint for post-logout redirection. See [browser SSO](oidc-keycloak.md#endpoints-and-session-protections). |
 | `PACKORY_BROWSER_NATIVE_PUBLISH_ENABLED` | `false` | Allow CSRF-protected browser SSO on the existing NuGet, npm, Cargo, PyPI, OCI, Maven, Go and Raw native write paths. Requires confidential OIDC browser SSO; native reads and MCP remain bearer-only. |
 | `PACKORY_TRUSTED_PROXY_IP` | *(unset)* | Exact reverse-proxy IP allowed to supply `X-Forwarded-Proto`; needed for HTTPS browser SSO behind TLS termination |
 | `PACKORY_MAX_RAW_FEED_BYTES` | `0` (disabled) | Logical committed-byte limit independently applied to every private Raw feed; 0–1 TiB. |
