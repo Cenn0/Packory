@@ -216,6 +216,10 @@ jobs:
         run: |
           docker build -t packory:ci .
           docker build --target database-worker -t packory:db-worker-ci .
+      - name: Verify actual .NET runtime security patch in both images
+        run: |
+          python3 -m unittest discover -s tests -p test_container_runtime_security.py -v
+          python3 scripts/check_container_runtime.py packory:ci packory:db-worker-ci
       - name: Exercise disposable HTTPS native clients and isolated container recovery
         run: |
           bash -n scripts/smoke_single_node_compose.sh scripts/smoke_single_node_native.sh scripts/smoke_single_node_tls.sh
