@@ -14,7 +14,7 @@ let catalogRequest = 0, securityRequest = 0, securityDetailRequest = 0;
 const catalogView = { nextOffset: null, count: 0, query: '', kind: '' };
 let accessRequest = 0;
 let receiptGeneration = 0;
-let sessionRefreshRequest = 0, sessionRefreshing = false;
+let sessionRefreshRequest = 0, sessionTransition = null;
 let qualityRequest = 0;
 let feedDetailRequest = 0, activityRequest = 0, auditRequest = 0, auditCursor = null;
 let pendingRequest = 0, integrityRequest = 0, integrityNextOffset = null, maintenanceStatus = null;
@@ -176,7 +176,7 @@ $('upload').addEventListener('submit', async event => {
   event.preventDefault();
   const formElement = event.currentTarget;
   const button = formElement.querySelector('button');
-  if (sessionRefreshing || !canWrite() || button.disabled) return;
+  if (sessionTransition || !canWrite() || button.disabled) return;
   const generation = receiptGeneration;
   button.disabled = true;
   $('upload-result').textContent = 'Importing…';
@@ -209,7 +209,7 @@ $('upload').addEventListener('submit', async event => {
 });
 $('publisher-review-form').addEventListener('submit', async event => {
   event.preventDefault();
-  if (sessionRefreshing) return;
+  if (sessionTransition) return;
   const generation = receiptGeneration;
   const receipt = $('publisher-review-receipt').value.trim();
   const target = $('publisher-review-result'); target.replaceChildren();
@@ -1094,8 +1094,9 @@ loadSkillAi();
 // Keep browser credentials only in HttpOnly server-managed cookies; do not
 // place ID/access/refresh tokens in localStorage, URLs, or client-side state.
 async function loadSso() {
+  if (sessionTransition === 'logout') return;
   const requestId = ++sessionRefreshRequest;
-  sessionRefreshing = true;
+  sessionTransition = 'refresh';
   // A refreshed session can belong to a different login with the same role.
   clearPublisherReceipts();
   try {
@@ -1115,6 +1116,7 @@ async function loadSso() {
     if (nextSso.authenticated) state.access = null;
     updateAccessUi();
     if (identityChanged) clearPrivilegedViews('Sign-in state changed. Refresh the current view to load data for this session.');
+    else clearPublisherReceipts();
     $('access-description').textContent = nextSso.authenticated
       ? 'Signed in with SSO. Dashboard actions use this session; no API token is required.'
       : nextSso.enabled
@@ -1141,7 +1143,7 @@ async function loadSso() {
     await loadManagedTokens();
   } finally {
     if (requestId === sessionRefreshRequest) {
-      sessionRefreshing = false;
+      sessionTransition = null;
       updatePublisherReceiptControls();
     }
   }
@@ -1179,7 +1181,7 @@ $('sso-logout').addEventListener('click', async () => {
   if (!state.sso.authenticated || !state.sso.csrfToken) return;
   const csrf = state.sso.csrfToken;
   sessionRefreshRequest++;
-  sessionRefreshing = true;
+  sessionTransition = 'logout';
   state.sso = { enabled: state.sso.enabled, authenticated: false, role: 'none', csrfToken: null };
   state.access = null;
   updateAccessUi();
@@ -1200,6 +1202,7 @@ $('sso-logout').addEventListener('click', async () => {
       throw new Error('Invalid logout destination');
     window.location.assign(target.href);
   } catch {
+    sessionTransition = null;
     await loadSso();
     $('feedback').textContent = 'Could not complete sign-out. Check the current sign-in status.';
   }
@@ -1303,8 +1306,9 @@ function clearActivityView() {
   $('audit-more').hidden = true; $('audit-more').disabled = false;
 }
 function updatePublisherReceiptControls() {
-  $('upload').querySelector('button').disabled = sessionRefreshing;
-  $('publisher-review-form').querySelector('button').disabled = sessionRefreshing;
+  const disabled = sessionTransition !== null;
+  $('upload').querySelector('button').disabled = disabled;
+  $('publisher-review-form').querySelector('button').disabled = disabled;
 }
 function clearPublisherReceipts() {
   receiptGeneration++;
@@ -2010,12 +2014,13 @@ function publishPathPart(value) {
   }).join('/');
 }
 async function nativePublish(path, options) {
+  const generation = receiptGeneration;
   const browser = state.sso.authenticated;
   const requestHeaders = { ...headers(), ...(options.headers || {}) };
   if (browser) requestHeaders['X-Packory-Csrf'] = state.sso.csrfToken;
   const response = await fetch(path, { ...options, headers: requestHeaders, credentials: 'same-origin' });
   if (!response.ok) {
-    if (response.status === 401 && browser) {
+    if (response.status === 401 && browser && generation === receiptGeneration && !sessionTransition) {
       await loadSso();
       if (!state.sso.enabled)
         throw new Error('Sign-in status unavailable. Check the connection before retrying.');
@@ -2098,7 +2103,7 @@ async function publishSelectedPackage() {
   return 'Published through the native ' + kind + ' endpoint. Verify the exact revision in Catalog or its private feed.';
 }
 $('native-publish-form').addEventListener('submit', async event => {
-  event.preventDefault(); if (!canWrite()) return;
+  event.preventDefault(); if (sessionTransition || !canWrite()) return;
   const submit = $('publish-submit'); submit.disabled = true; $('publish-result').textContent = 'Uploading and validating…';
   try { $('publish-result').textContent = await publishSelectedPackage(); }
   catch (error) { $('publish-result').textContent = 'Publication failed: ' + error.message; }

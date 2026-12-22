@@ -795,7 +795,7 @@ async function main() {
       assert.equal(put.csrfHeader, 'synthetic-csrf-token');
       assert.equal(put.authorization, '', 'browser session must not synthesize bearer tokens');
     });
-    await scenario('logout uses a same-origin POST and discards a pending skill receipt', call => {
+    await scenario('logout discards a pending skill receipt and ignores a late native 401', call => {
       if (call.kind === 'session')
         return { enabled: true, authenticated: true, role: 'admin', csrfToken: 'synthetic-csrf-token' };
       if (call.kind === 'skill-import')
@@ -807,6 +807,16 @@ async function main() {
       const oldImport = h.holdNext('skill-import');
       await h.page.locator('#upload').dispatchEvent('submit', { bubbles: true, cancelable: true });
       await oldImport.seen;
+      const nativeSeen = deferred(), releaseNative = deferred();
+      await h.page.route(assets.origin + '/nuget/v3/push', async route => {
+        nativeSeen.resolve();
+        await releaseNative.promise;
+        await route.fulfill({ status: 401, contentType: 'application/json', body: '{}' });
+      });
+      const nativeResult = h.page.evaluate(() =>
+        nativePublish('/nuget/v3/push', { method: 'PUT' }).then(() => null, error => error.message));
+      await nativeSeen.promise;
+      const sessionsBeforeLogout = h.calls.filter(call => call.kind === 'session').length;
       const release = deferred();
       const provider = 'https://identity.example.invalid/end-session';
       await h.page.route(provider, route => route.fulfill({ contentType: 'text/html', body: '<title>Provider logout</title>' }));
@@ -829,15 +839,29 @@ async function main() {
         assert.equal(await h.page.locator('#nav-reviews').isVisible(), false);
         assert.equal(await h.page.locator('#sso-logout').isVisible(), false);
         assert.equal(await h.page.locator('#sso-login').isVisible(), false);
+        releaseNative.resolve();
+        assert.equal(await nativeResult, 'HTTP 401');
+        assert.equal(h.calls.filter(call => call.kind === 'session').length, sessionsBeforeLogout);
+        assert.equal(await h.page.locator('#sso-status').textContent(), 'Signing out…');
         await oldImport.release();
         assert.equal(await h.page.locator('#upload-result').textContent(), '');
-        assert.equal(await h.page.locator('#publisher-review-receipt').inputValue(), '');
+        const receipt = h.page.locator('#publisher-review-receipt');
+        assert.equal(await receipt.inputValue(), '');
+        await receipt.evaluate((input, value) => { input.value = value; }, fileDigest);
+        const upload = h.page.locator('#upload'), review = h.page.locator('#publisher-review-form');
+        assert.equal(await upload.locator('button[type="submit"]').isDisabled(), true);
+        assert.equal(await review.locator('button[type="submit"]').isDisabled(), true);
+        await upload.dispatchEvent('submit', { bubbles: true, cancelable: true });
+        await review.dispatchEvent('submit', { bubbles: true, cancelable: true });
+        assert.equal(h.calls.filter(call => call.kind === 'skill-import').length, 1);
+        assert.equal(h.calls.filter(call => call.kind === 'skill-receipt').length, 0);
         await h.healthy();
         const arrived = h.page.waitForURL(provider);
         release.resolve();
         await arrived;
         assert.equal(await h.page.title(), 'Provider logout');
       } finally {
+        releaseNative.resolve();
         release.resolve();
       }
     });
@@ -876,6 +900,7 @@ async function main() {
       assert.equal(await submit.isDisabled(), true);
       assert.equal(await reviewSubmit.isDisabled(), true);
       try {
+        await receipt.fill(archiveDigest);
         await form.dispatchEvent('submit', { bubbles: true, cancelable: true });
         await reviewForm.dispatchEvent('submit', { bubbles: true, cancelable: true });
       } finally {
