@@ -123,13 +123,21 @@ def anonymous_reader(image):
     return read
 
 
-def verify(sha, reader_factory=anonymous_reader):
+def verify(sha, reader_factory=anonymous_reader, *, expected_manifest_digests=None):
     if not re.fullmatch(r'[0-9a-f]{40}', sha):
         raise Blocked('exact_source_sha_required')
+    if expected_manifest_digests is not None and (
+            set(expected_manifest_digests) != set(IMAGES) or
+            any(type(value) is not str or not re.fullmatch(r'sha256:[a-f0-9]{64}', value)
+                for value in expected_manifest_digests.values())):
+        raise Blocked('expected_manifest_digests_required')
     result = []
     for image in IMAGES:
         read = reader_factory(image)
         manifest_bytes = read('/manifests/sha-' + sha, retain=True)
+        manifest_digest = digest(manifest_bytes)
+        if expected_manifest_digests is not None and manifest_digest != expected_manifest_digests[image]:
+            raise Blocked('published_manifest_digest_mismatch')
         manifest = parse_json(manifest_bytes)
         if (type(manifest) is not dict or manifest.get('schemaVersion') != 2 or
                 manifest.get('mediaType') not in MANIFEST_TYPES or
@@ -154,7 +162,6 @@ def verify(sha, reader_factory=anonymous_reader):
         for layer_digest, size in layers:
             read('/blobs/' + layer_digest, layer_digest, size)
         # Read by digest too, so the recorded reference is independently retrievable.
-        manifest_digest = digest(manifest_bytes)
         if read('/manifests/' + manifest_digest, retain=True) != manifest_bytes:
             raise Blocked('manifest_digest_readback_mismatch')
         result.append({'image': 'ghcr.io/' + image, 'manifestDigest': manifest_digest,
@@ -169,11 +176,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--sha', required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--expected-packory-manifest')
+    parser.add_argument('--expected-scanner-manifest')
     args = parser.parse_args()
+    expected = (args.expected_packory_manifest, args.expected_scanner_manifest)
+    pins = dict(zip(IMAGES, expected, strict=True)) if any(value is not None for value in expected) else None
     try:
         if args.output.exists() or args.output.is_symlink():
             raise Blocked('output_must_be_new')
-        report = verify(args.sha)
+        report = verify(args.sha, expected_manifest_digests=pins)
         with args.output.open('x', encoding='utf-8') as output:
             output.write(json.dumps(report, indent=2) + '\n')
     except (Blocked, OSError, ValueError, TypeError, KeyError, RecursionError):
