@@ -6,6 +6,12 @@ namespace Packory.Tests;
 
 public sealed class BlobCapacityTests
 {
+    private sealed class FailingInput(IOException error) : MemoryStream
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            ValueTask.FromException<int>(error);
+    }
+
     [Fact]
     public async Task FilesystemQuotaRejectsOverflowWithoutLosingEarlierArtifacts()
     {
@@ -46,6 +52,27 @@ public sealed class BlobCapacityTests
             Assert.NotNull(store.Existing("nuget/keep/1.0.0/keep.1.0.0.nupkg"));
             Assert.Null(store.Existing("npm-metadata/a.json"));
             Assert.Null(store.Existing("nuget-registration/a/b.json"));
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public async Task OrdinaryIoFailurePreservesExistingMetadataAndDoesNotReportQuotaExhaustion()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "packory-blob-io-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            const string key = "npm-metadata/package.json";
+            var original = Encoding.UTF8.GetBytes("{}");
+            var store = new BlobStore(new Settings { DataDirectory = root });
+            await store.ReplaceAsync(key, new MemoryStream(original), 100, CancellationToken.None);
+            var failure = new IOException("Synthetic unrelated I/O failure.");
+            using var broken = new FailingInput(failure);
+            var observed = await Assert.ThrowsAsync<IOException>(() =>
+                store.ReplaceAsync(key, broken, 100, CancellationToken.None));
+            Assert.Same(failure, observed);
+            Assert.Equal(original, await File.ReadAllBytesAsync(store.Existing(key)!));
+            Assert.Empty(Directory.EnumerateFiles(Path.Combine(root, "blobs"), ".meta-*.tmp"));
         }
         finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
     }
