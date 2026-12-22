@@ -602,10 +602,14 @@ app.MapGet("/api/auth/capabilities", (Settings cfg, HttpContext ctx) =>
         canWrite = write, canAdmin = admin });
 }).RequireRateLimiting("publish");
 app.MapGet("/health/live", () => Results.Ok(new { status = "live" }));
-app.MapGet("/health/ready", (IPackageDatabase db, ArtifactRecovery recovery) =>
+app.MapGet("/health/ready", (IPackageDatabase db, ArtifactRecovery recovery, BlobStore blobs) =>
 {
     if (activeSettings.RecoveryMaintenance || (!readerInstance && !startupLease.IsHeld()) || !db.IsHealthy())
         return Results.Json(new { status = "maintenance-or-lease-lost" },
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+
+    if (!readerInstance && activeSettings.BlobProvider == "filesystem" && !blobs.IsFilesystemAvailable())
+        return Results.Json(new { status = "blob-filesystem-unavailable" },
             statusCode: StatusCodes.Status503ServiceUnavailable);
 
     var missing = recovery.MissingHostedCount();
