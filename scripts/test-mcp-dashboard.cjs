@@ -868,7 +868,24 @@ async function main() {
       await oldReview.seen;
 
       publisherCsrf = 'synthetic-csrf-second-session';
-      await h.page.evaluate(() => loadSso());
+      const sessionReply = h.holdNext('session');
+      const refresh = h.page.evaluate(() => loadSso());
+      await sessionReply.seen;
+      const reviewForm = h.page.locator('#publisher-review-form');
+      const reviewSubmit = reviewForm.locator('button[type="submit"]');
+      assert.equal(await submit.isDisabled(), true);
+      assert.equal(await reviewSubmit.isDisabled(), true);
+      try {
+        await form.dispatchEvent('submit', { bubbles: true, cancelable: true });
+        await reviewForm.dispatchEvent('submit', { bubbles: true, cancelable: true });
+      } finally {
+        await sessionReply.release();
+      }
+      await refresh;
+      assert.equal(h.calls.filter(call => call.kind === 'skill-import').length, 1);
+      assert.equal(h.calls.filter(call => call.kind === 'skill-receipt').length, 1);
+      assert.equal(await submit.isDisabled(), false);
+      assert.equal(await reviewSubmit.isDisabled(), false);
       assert.equal(await receipt.inputValue(), '');
       await receipt.fill(archiveDigest);
       const currentImport = h.holdNext('skill-import');

@@ -14,6 +14,7 @@ let catalogRequest = 0, securityRequest = 0, securityDetailRequest = 0;
 const catalogView = { nextOffset: null, count: 0, query: '', kind: '' };
 let accessRequest = 0;
 let receiptGeneration = 0;
+let sessionRefreshRequest = 0, sessionRefreshing = false;
 let qualityRequest = 0;
 let feedDetailRequest = 0, activityRequest = 0, auditRequest = 0, auditCursor = null;
 let pendingRequest = 0, integrityRequest = 0, integrityNextOffset = null, maintenanceStatus = null;
@@ -175,7 +176,7 @@ $('upload').addEventListener('submit', async event => {
   event.preventDefault();
   const formElement = event.currentTarget;
   const button = formElement.querySelector('button');
-  if (!canWrite() || button.disabled) return;
+  if (sessionRefreshing || !canWrite() || button.disabled) return;
   const generation = receiptGeneration;
   button.disabled = true;
   $('upload-result').textContent = 'Importing…';
@@ -208,6 +209,7 @@ $('upload').addEventListener('submit', async event => {
 });
 $('publisher-review-form').addEventListener('submit', async event => {
   event.preventDefault();
+  if (sessionRefreshing) return;
   const generation = receiptGeneration;
   const receipt = $('publisher-review-receipt').value.trim();
   const target = $('publisher-review-result'); target.replaceChildren();
@@ -1092,12 +1094,15 @@ loadSkillAi();
 // Keep browser credentials only in HttpOnly server-managed cookies; do not
 // place ID/access/refresh tokens in localStorage, URLs, or client-side state.
 async function loadSso() {
+  const requestId = ++sessionRefreshRequest;
+  sessionRefreshing = true;
   // A refreshed session can belong to a different login with the same role.
   clearPublisherReceipts();
   try {
     const response = await fetch('/auth/session', { credentials: 'same-origin', cache: 'no-store' });
     if (!response.ok) throw new Error('Session endpoint unavailable');
     const session = await response.json();
+    if (requestId !== sessionRefreshRequest) return;
     const nextSso = { enabled: !!session.enabled, authenticated: !!session.authenticated,
       role: session.role || 'none', csrfToken: session.csrfToken || null };
     const identityChanged = state.sso.enabled !== nextSso.enabled ||
@@ -1126,6 +1131,7 @@ async function loadSso() {
     if (activeRoute === 'connectors') await loadConnectors();
     if (activeRoute === 'databases') await loadDatabases();
   } catch (_) {
+    if (requestId !== sessionRefreshRequest) return;
     state.sso = { enabled: false, authenticated: false, role: 'none', csrfToken: null };
     $('api-token-fallback').hidden = false;
     updateAccessUi();
@@ -1133,6 +1139,11 @@ async function loadSso() {
     $('access-description').textContent = 'Browser sign-in status is unavailable. API tokens remain supported and are held in page memory only.';
     $('sso-status').textContent = 'SSO status unavailable; API tokens remain supported';
     await loadManagedTokens();
+  } finally {
+    if (requestId === sessionRefreshRequest) {
+      sessionRefreshing = false;
+      updatePublisherReceiptControls();
+    }
   }
 }
 async function refreshTokenAccess() {
@@ -1167,6 +1178,8 @@ $('sso-login').addEventListener('click', () => window.location.assign('/auth/log
 $('sso-logout').addEventListener('click', async () => {
   if (!state.sso.authenticated || !state.sso.csrfToken) return;
   const csrf = state.sso.csrfToken;
+  sessionRefreshRequest++;
+  sessionRefreshing = true;
   state.sso = { enabled: state.sso.enabled, authenticated: false, role: 'none', csrfToken: null };
   state.access = null;
   updateAccessUi();
@@ -1289,9 +1302,13 @@ function clearActivityView() {
   $('integrity-more').hidden = true; $('cache-evict').hidden = true;
   $('audit-more').hidden = true; $('audit-more').disabled = false;
 }
+function updatePublisherReceiptControls() {
+  $('upload').querySelector('button').disabled = sessionRefreshing;
+  $('publisher-review-form').querySelector('button').disabled = sessionRefreshing;
+}
 function clearPublisherReceipts() {
   receiptGeneration++;
-  $('upload').querySelector('button').disabled = false;
+  updatePublisherReceiptControls();
   $('upload-result').replaceChildren(); $('publisher-review-receipt').value = '';
   $('publisher-review-result').replaceChildren();
 }
