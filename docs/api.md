@@ -227,8 +227,19 @@ The authenticated Streamable HTTP endpoint is `/mcp`. It requires an explicit gl
 | `skills/get` | Exact approved manifest, file digests and canonical resource URIs |
 | `resources/directory/read` | Direct children of one approved directory; at most 100 entries, archive/directory-bound `nextCursor` |
 | `resources/read` | Exact approved file bytes, text or binary as appropriate |
+| `find_skill_sections(query, name?, version?, cursor?)` | Bounded heading search in approved global Skills. Returns references without section bodies. |
+| `read_skill_section(uri, archiveSha256, startLine, offset=0)` | One verified Markdown section with optional continuation. |
 
 Continue each page with the returned cursor and the original query/kind/name/directory. Cursors grant no permissions and are not historical snapshots. Invalid or mismatched parameters return MCP `InvalidParams` (`-32602`). Skill eligibility is applied before artifact page limits and rechecked for content delivery; private-feed records are excluded from global discovery. See [MCP integration](mcp-security-integration.md) for URI, digest, caching and OAuth metadata behavior.
+
+### Skill section discovery prototype
+
+The read-only section tools apply only to the approved global catalog with Skill approval enforcement enabled.
+`find_skill_sections` ranks literal terms against Markdown headings, paths and section text. Results contain a heading and a reference (`uri`, `archiveSha256`, `startLine`), without the section text. Pass both `name` and `version` for exact revision search. Catalog searches examine up to four approved revisions per page. Follow `nextCursor` with the original query even if the page has no hits. Each page returns up to twelve hits and reports `truncated` if it had additional matches. Narrow the query or select an exact revision for more focused results.
+
+Pass the three reference fields to `read_skill_section`. An available result includes `status` and `text`. When present, `nextOffset` continues the section in chunks of at most 4,096 UTF-16 code units while preserving Unicode characters. Reuse the same reference for each chunk. Current publication, approval and archive SHA-256 are checked on each call. A stale, revoked or missing reference returns `status: unavailable` without text.
+
+The on-demand index covers standalone ATX headings (`#` through `######`) outside delimited leading frontmatter, fenced code and indented list continuations. It indexes up to 256 headings per file. Each section ends at the next standalone heading. The scan starts with `SKILL.md` and covers up to sixteen bounded UTF-8 Markdown files per revision. It uses the existing per-file and aggregate Markdown byte limits. Treat returned Markdown as document content. The tools do not run it or contact a model provider.
 
 ## Read-only Skill quality
 

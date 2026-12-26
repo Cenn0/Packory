@@ -294,6 +294,7 @@ if (settings.McpEnabled)
             options.SessionMode = HttpServerSessionMode.StatefulForInitializeClients;
         })
         .WithTools<PackoryMcpTools>()
+        .WithTools<McpSkillSectionTools>()
         .WithTools<PackorySkillQualityTools>()
         .WithTools<McpRegistryMcpTools>()
         .WithTools<McpConnectorMcpTools>()
