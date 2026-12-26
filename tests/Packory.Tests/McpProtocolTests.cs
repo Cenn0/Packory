@@ -17,10 +17,11 @@ using ModelContextProtocol.Client;
 using ModelContextProtocol.Protocol;
 using Packory;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace Packory.Tests;
 
-public sealed class McpProtocolTests
+public sealed class McpProtocolTests(ITestOutputHelper output)
 {
     private const string AdminToken = "synthetic-protocol-admin-credential-only";
     private const string ReaderToken = "synthetic-protocol-reader-credential-only";
@@ -67,12 +68,12 @@ public sealed class McpProtocolTests
 
         public async Task<(string Digest, Dictionary<string, byte[]> Files)> Publish(
             string name, string version = "1.0.0", Dictionary<string, byte[]>? extraFiles = null,
-            string extraFrontmatter = "", bool legacyInvalidFixture = false)
+            string extraFrontmatter = "", bool legacyInvalidFixture = false, string body = "# Fixture\n")
         {
             var files = new Dictionary<string, byte[]>(StringComparer.Ordinal)
             {
                 ["SKILL.md"] = Encoding.UTF8.GetBytes("---\nname: " + name +
-                    "\ndescription: Inert protocol fixture\n" + extraFrontmatter + "---\n# Fixture\n")
+                    "\ndescription: Inert protocol fixture\n" + extraFrontmatter + "---\n" + body)
             };
             foreach (var (path, bytes) in extraFiles ?? []) files.Add(path, bytes);
             using var buffer = new MemoryStream();
@@ -380,6 +381,214 @@ public sealed class McpProtocolTests
             }, timeout.Token));
         Assert.Equal(McpErrorCode.InvalidParams, revoked.ErrorCode);
     }
+
+    [Fact]
+    public async Task SkillSectionsReduceMcpTextAndOldReferencesStopAtRevocation()
+    {
+        using var host = new Host();
+        using var http = host.CreateClient();
+        const string name = "section-recovery";
+        const string path = "references/recovery guide.md";
+        const string selected = "## Verify restore\r\nCompare the manifest digest before reopening readers.\r\n\r\n";
+        var filler = string.Concat(Enumerable.Repeat("Unrelated inventory notes for this test fixture.\r\n", 220));
+        var markdown = "# Inventory\r\n" + filler + selected + "## Clean up\r\n" + filler;
+        var files = new Dictionary<string, byte[]> { [path] = Encoding.UTF8.GetBytes(markdown) };
+        var first = await host.Publish(name, extraFiles: files);
+        var control = await host.Publish(name, "2.0.0", files);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await using var mcp = await Connect(http, timeout.Token);
+        var tools = await mcp.ListToolsAsync(cancellationToken: timeout.Token);
+        Assert.Contains(tools, tool => tool.Name == "find_skill_sections");
+        Assert.Contains(tools, tool => tool.Name == "read_skill_section");
+
+        var filter = new Dictionary<string, object?>
+        {
+            ["query"] = "verify restore", ["name"] = name, ["version"] = "1.0.0"
+        };
+        var (search, searchBytes) = await CallSectionTool(mcp, "find_skill_sections", filter, timeout.Token);
+        var match = Assert.Single(search.GetProperty("items").EnumerateArray());
+        var uri = PackoryMcpCatalog.UriFor("1.0.0", name, path);
+        Assert.Equal(uri, match.GetProperty("uri").GetString());
+        Assert.Equal(first.Digest, match.GetProperty("archiveSha256").GetString());
+        Assert.Equal("Verify restore", match.GetProperty("heading").GetString());
+        Assert.DoesNotContain("Compare the manifest digest", match.GetRawText());
+        var reference = SectionReference(match);
+        var (section, sectionBytes) = await CallSectionTool(mcp, "read_skill_section", reference, timeout.Token);
+        Assert.Equal("available", section.GetProperty("status").GetString());
+        Assert.Equal(selected, section.GetProperty("text").GetString());
+        Assert.False(section.TryGetProperty("nextOffset", out _));
+
+        var full = await mcp.ReadResourceAsync(uri, cancellationToken: timeout.Token);
+        var fullText = Assert.IsType<TextResourceContents>(Assert.Single(full.Contents)).Text;
+        Assert.Equal(markdown, fullText);
+        var fullBytes = Encoding.UTF8.GetByteCount(fullText);
+        var targetedBytes = searchBytes + sectionBytes;
+        Assert.True(targetedBytes < fullBytes / 2);
+        output.WriteLine($"Skill section text bytes: full={fullBytes}, find+read={targetedBytes}, " +
+            $"section={Encoding.UTF8.GetByteCount(selected)}");
+
+        var wrongDigest = new Dictionary<string, object?>(reference)
+            { ["archiveSha256"] = new string('0', 64) };
+        await AssertUnavailable(mcp, wrongDigest, timeout.Token);
+
+        host.Revoke(name, first.Digest);
+        await AssertUnavailable(mcp, reference, timeout.Token);
+        var (revokedSearch, _) = await CallSectionTool(mcp, "find_skill_sections", filter, timeout.Token);
+        Assert.Empty(revokedSearch.GetProperty("items").EnumerateArray());
+        await using var reconnected = await Connect(http, timeout.Token);
+        await AssertUnavailable(reconnected, reference, timeout.Token);
+
+        var controlFilter = new Dictionary<string, object?>(filter) { ["version"] = "2.0.0" };
+        var (controlSearch, _) = await CallSectionTool(reconnected, "find_skill_sections", controlFilter, timeout.Token);
+        var controlMatch = Assert.Single(controlSearch.GetProperty("items").EnumerateArray());
+        Assert.Equal(control.Digest, controlMatch.GetProperty("archiveSha256").GetString());
+        var (controlRead, _) = await CallSectionTool(reconnected, "read_skill_section",
+            SectionReference(controlMatch), timeout.Token);
+        Assert.Equal(selected, controlRead.GetProperty("text").GetString());
+    }
+
+    [Fact]
+    public async Task SkillSectionSearchContinuesPastTheCatalogPageAndSkipsRevokedSkills()
+    {
+        using var host = new Host();
+        using var http = host.CreateClient();
+        var fixture = new Dictionary<string, byte[]> {
+            ["references/example.md"] = Encoding.UTF8.GetBytes("## Unique verification\nRead the receipt.\n") };
+        var first = await host.Publish("section-a", extraFiles: fixture);
+        await host.Publish("section-b", extraFiles: fixture);
+        await host.Publish("section-c", extraFiles: fixture);
+        await host.Publish("section-d", extraFiles: fixture);
+        await host.Publish("section-e", extraFiles: fixture);
+        await host.Publish("section-f", extraFiles: fixture);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await using var mcp = await Connect(http, timeout.Token);
+        var query = new Dictionary<string, object?> { ["query"] = "unique verification" };
+        var (page, _) = await CallSectionTool(mcp, "find_skill_sections", query, timeout.Token);
+        Assert.Equal(4, page.GetProperty("items").GetArrayLength());
+        query["cursor"] = page.GetProperty("nextCursor").GetString()!;
+        host.Revoke("section-a", first.Digest);
+
+        var (continuation, _) = await CallSectionTool(mcp, "find_skill_sections", query, timeout.Token);
+        var urls = continuation.GetProperty("items").EnumerateArray().Select(
+            hit => hit.GetProperty("uri").GetString()).ToArray();
+        Assert.Equal(new[]
+        {
+            "skill://packory/1.0.0/section-e/references/example.md",
+            "skill://packory/1.0.0/section-f/references/example.md"
+        }, urls);
+        Assert.False(continuation.TryGetProperty("nextCursor", out _));
+        var (fresh, _) = await CallSectionTool(mcp, "find_skill_sections",
+            new Dictionary<string, object?> { ["query"] = "unique verification" }, timeout.Token);
+        Assert.DoesNotContain("section-a", fresh.GetRawText());
+    }
+
+    [Fact]
+    public async Task SkillSectionPaginationPreservesCharactersAndIgnoresHeadingsInFences()
+    {
+        using var host = new Host();
+        using var http = host.CreateClient();
+        const string title = "# Chunk verification\n";
+        var part = title + new string('x', 4095 - title.Length) + "\U0001F4E6" + new string('y', 200);
+        var expected = part + "\n~~~text\n# Synthetic heading\n~~~\n";
+        var fixture = new Dictionary<string, byte[]>
+        {
+            ["references/long.md"] = Encoding.UTF8.GetBytes(expected + "# Next section\nSeparate text.\n"),
+            ["references/frontmatter.md"] = Encoding.UTF8.GetBytes("---\n# synthetic heading\n---\n# Valid heading\n"),
+            ["references/thematic-break.md"] = Encoding.UTF8.GetBytes("---\r\n\r\n# Thematic break heading\r\nRead the receipt.\r\n"),
+            ["references/nested-fences.md"] = Encoding.UTF8.GetBytes(
+                "# List inventory\n- ```text\n  # Nested unordered example\n  ```\n" +
+                "1. ~~~text\n   # Nested ordered example\n   ~~~\n# Verification sentinel\nCheck the receipt.\n"),
+            ["references/wide-padding.md"] = Encoding.UTF8.GetBytes(
+                "# Padding context\n-   ```text\n    # Padded code decoy\n    ```\n" +
+                "  # Standalone boundary\nRestore continuity.\n")
+        };
+        var published = await host.Publish("section-chunks", extraFiles: fixture, body: "# Checklist\nInspect the attestation.\n");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await using var mcp = await Connect(http, timeout.Token);
+        var query = new Dictionary<string, object?>
+        {
+            ["query"] = "synthetic heading", ["name"] = "section-chunks", ["version"] = "1.0.0"
+        };
+        var (search, _) = await CallSectionTool(mcp, "find_skill_sections", query, timeout.Token);
+        Assert.DoesNotContain(search.GetProperty("items").EnumerateArray(), hit =>
+            string.Equals(hit.GetProperty("heading").GetString(), "synthetic heading", StringComparison.OrdinalIgnoreCase));
+        var match = Assert.Single(search.GetProperty("items").EnumerateArray(),
+            hit => hit.GetProperty("heading").GetString() == "Chunk verification");
+        var reference = SectionReference(match);
+        var (first, _) = await CallSectionTool(mcp, "read_skill_section", reference, timeout.Token);
+        Assert.Equal(4095, first.GetProperty("nextOffset").GetInt32());
+        reference["offset"] = first.GetProperty("nextOffset").GetInt32();
+        var (next, _) = await CallSectionTool(mcp, "read_skill_section", reference, timeout.Token);
+        Assert.Equal(expected, first.GetProperty("text").GetString() + next.GetProperty("text").GetString());
+        Assert.False(next.TryGetProperty("nextOffset", out _));
+
+        query["query"] = "attestation";
+        var (manifestSearch, _) = await CallSectionTool(mcp, "find_skill_sections", query, timeout.Token);
+        var manifest = Assert.Single(manifestSearch.GetProperty("items").EnumerateArray());
+        Assert.EndsWith("/SKILL.md", manifest.GetProperty("uri").GetString());
+        var (manifestRead, _) = await CallSectionTool(mcp, "read_skill_section",
+            SectionReference(manifest), timeout.Token);
+        Assert.Equal("# Checklist\nInspect the attestation.\n", manifestRead.GetProperty("text").GetString());
+
+        query["query"] = "thematic break";
+        var (breakSearch, _) = await CallSectionTool(mcp, "find_skill_sections", query, timeout.Token);
+        var breakMatch = Assert.Single(breakSearch.GetProperty("items").EnumerateArray());
+        Assert.Equal("Thematic break heading", breakMatch.GetProperty("heading").GetString());
+        Assert.Equal(3, breakMatch.GetProperty("startLine").GetInt32());
+        var (breakRead, _) = await CallSectionTool(mcp, "read_skill_section",
+            SectionReference(breakMatch), timeout.Token);
+        Assert.Equal("# Thematic break heading\r\nRead the receipt.\r\n", breakRead.GetProperty("text").GetString());
+
+        query["query"] = "unordered example";
+        var (nestedSearch, _) = await CallSectionTool(mcp, "find_skill_sections", query, timeout.Token);
+        var enclosing = Assert.Single(nestedSearch.GetProperty("items").EnumerateArray());
+        Assert.Equal("List inventory", enclosing.GetProperty("heading").GetString());
+
+        query["query"] = "verification sentinel";
+        var (nextSearch, _) = await CallSectionTool(mcp, "find_skill_sections", query, timeout.Token);
+        var nextHeading = Assert.Single(nextSearch.GetProperty("items").EnumerateArray(),
+            hit => hit.GetProperty("heading").GetString() == "Verification sentinel");
+        var (nextRead, _) = await CallSectionTool(mcp, "read_skill_section",
+            SectionReference(nextHeading), timeout.Token);
+        Assert.Equal("# Verification sentinel\nCheck the receipt.\n", nextRead.GetProperty("text").GetString());
+
+        query["query"] = "standalone boundary";
+        var (paddedSearch, _) = await CallSectionTool(mcp, "find_skill_sections", query, timeout.Token);
+        var standalone = Assert.Single(paddedSearch.GetProperty("items").EnumerateArray());
+        Assert.Equal("Standalone boundary", standalone.GetProperty("heading").GetString());
+        Assert.Equal(5, standalone.GetProperty("startLine").GetInt32());
+        var (paddedRead, _) = await CallSectionTool(mcp, "read_skill_section",
+            SectionReference(standalone), timeout.Token);
+        Assert.Equal("  # Standalone boundary\nRestore continuity.\n", paddedRead.GetProperty("text").GetString());
+
+        host.Revoke("section-chunks", published.Digest);
+        await AssertUnavailable(mcp, reference, timeout.Token);
+    }
+
+    private static Dictionary<string, object?> SectionReference(JsonElement match) => new()
+    {
+        ["uri"] = match.GetProperty("uri").GetString(),
+        ["archiveSha256"] = match.GetProperty("archiveSha256").GetString(),
+        ["startLine"] = match.GetProperty("startLine").GetInt32()
+    };
+
+    private static async Task AssertUnavailable(McpClient mcp, Dictionary<string, object?> reference, CancellationToken ct)
+    {
+        var (result, _) = await CallSectionTool(mcp, "read_skill_section", reference, ct);
+        Assert.Equal("unavailable", result.GetProperty("status").GetString());
+        Assert.False(result.TryGetProperty("text", out _));
+    }
+
+    private static async Task<(JsonElement Result, int Bytes)> CallSectionTool(McpClient mcp,
+        string tool, Dictionary<string, object?> arguments, CancellationToken ct)
+    {
+        var response = await mcp.CallToolAsync(tool, arguments, cancellationToken: ct);
+        Assert.False(response.IsError == true, JsonSerializer.Serialize(response));
+        var text = Assert.IsType<TextContentBlock>(Assert.Single(response.Content)).Text;
+        using var json = JsonDocument.Parse(text);
+        return (json.RootElement.Clone(), Encoding.UTF8.GetByteCount(text));
+    }
+
 
     [Theory]
     [InlineData("skills/list", "{\"cursor\":-1}")]
