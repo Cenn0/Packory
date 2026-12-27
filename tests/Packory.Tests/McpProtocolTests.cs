@@ -448,38 +448,55 @@ public sealed class McpProtocolTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void SkillSectionWindowAdmitsNewCursorAtCacheCapacity()
+    {
+        using var windows = new McpSkillRankedWindows();
+        var value = new McpSkillRankedWindows.Window([], null, false);
+        var ids = Enumerable.Range(0, 65).Select(_ => windows.Remember("query", value)).ToArray();
+        Assert.True(windows.TryRead(ids[^1], "query", out var returned));
+        Assert.Same(value, returned);
+        Assert.False(windows.TryRead(ids[^1], "other query", out _));
+        Assert.Equal(64, ids.Count(id => windows.TryRead(id, "query", out _)));
+    }
+
+    [Fact]
     public async Task SkillSectionSearchContinuesPastTheCatalogPageAndSkipsRevokedSkills()
     {
         using var host = new Host();
         using var http = host.CreateClient();
-        var fixture = new Dictionary<string, byte[]> {
+        var high = new Dictionary<string, byte[]> {
             ["references/example.md"] = Encoding.UTF8.GetBytes("## Unique verification\nRead the receipt.\n") };
-        var first = await host.Publish("section-a", extraFiles: fixture);
-        await host.Publish("section-b", extraFiles: fixture);
-        await host.Publish("section-c", extraFiles: fixture);
-        await host.Publish("section-d", extraFiles: fixture);
-        await host.Publish("section-e", extraFiles: fixture);
-        await host.Publish("section-f", extraFiles: fixture);
+        var low = new Dictionary<string, byte[]> {
+            ["references/example.md"] = Encoding.UTF8.GetBytes("## Inventory\nAn unrelated verification date.\n") };
+        string? revocationDigest = null;
+        for (var index = 0; index < 18; index++)
+        {
+            var revision = await host.Publish($"section-{index:D2}", extraFiles: index < 3 ? low : high);
+            if (index == 16) revocationDigest = revision.Digest;
+        }
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         await using var mcp = await Connect(http, timeout.Token);
         var query = new Dictionary<string, object?> { ["query"] = "unique verification" };
         var (page, _) = await CallSectionTool(mcp, "find_skill_sections", query, timeout.Token);
-        Assert.Equal(4, page.GetProperty("items").GetArrayLength());
+        var first = page.GetProperty("items").EnumerateArray().ToArray();
+        Assert.Equal(12, first.Length);
+        Assert.All(first, hit => Assert.Equal("Unique verification", hit.GetProperty("heading").GetString()));
+        Assert.Contains("/section-03/", first[0].GetProperty("uri").GetString());
         query["cursor"] = page.GetProperty("nextCursor").GetString()!;
-        host.Revoke("section-a", first.Digest);
+        host.Revoke("section-16", revocationDigest!);
+        var blobs = host.Services.GetRequiredService<BlobStore>();
+        var replacedBlob = blobs.Existing(SkillEndpoints.SkillKey("section-17", "1.0.0"));
+        Assert.NotNull(replacedBlob);
+        await File.WriteAllTextAsync(replacedBlob!, "Invalidated synthetic archive");
 
         var (continuation, _) = await CallSectionTool(mcp, "find_skill_sections", query, timeout.Token);
         var urls = continuation.GetProperty("items").EnumerateArray().Select(
             hit => hit.GetProperty("uri").GetString()).ToArray();
-        Assert.Equal(new[]
-        {
-            "skill://packory/1.0.0/section-e/references/example.md",
-            "skill://packory/1.0.0/section-f/references/example.md"
-        }, urls);
+        Assert.Equal(new[]{15,0,1,2}.Select(index => $"skill://packory/1.0.0/section-{index:D2}/references/example.md"), urls);
         Assert.False(continuation.TryGetProperty("nextCursor", out _));
         var (fresh, _) = await CallSectionTool(mcp, "find_skill_sections",
             new Dictionary<string, object?> { ["query"] = "unique verification" }, timeout.Token);
-        Assert.DoesNotContain("section-a", fresh.GetRawText());
+        Assert.DoesNotContain("section-16", fresh.GetRawText());
     }
 
     [Fact]
