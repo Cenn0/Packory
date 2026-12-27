@@ -284,6 +284,7 @@ builder.Services.AddSingleton<IDatabaseConnectorExecutor, IsolatedDatabaseConnec
 builder.Services.AddSingleton<DatabaseConnectorService>();
 builder.Services.AddSingleton<ModelCatalogStore>();
 builder.Services.AddSingleton<Microsoft.Extensions.Options.IConfigureOptions<McpServerOptions>, PackoryMcpOptionsConfigurator>();
+builder.Services.AddSingleton<McpSkillRankedWindows>();
 builder.Services.AddSingleton<SkillScanCoordinator>();
 builder.Services.AddHostedService(provider => provider.GetRequiredService<SkillScanCoordinator>());
 if (settings.McpEnabled)
