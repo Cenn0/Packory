@@ -8,11 +8,48 @@ namespace Packory.Tests;
 /// <summary>Runs against a disposable PostgreSQL service container in the dedicated CI job.</summary>
 public sealed class PostgresProviderTests
 {
-    [Fact]
+    [PostgresFeedFact]
+    public async Task ConcurrentVersionsEnrollOnlyOneNewSkillName()
+    {
+        var shared = Environment.GetEnvironmentVariable("PACKORY_TEST_POSTGRES")!;
+        var schema = "intake_race_" + Guid.NewGuid().ToString("N")[..16];
+        await using var admin = new NpgsqlConnection(shared);
+        await admin.OpenAsync();
+        await using (var create = new NpgsqlCommand("CREATE SCHEMA " + schema, admin))
+            await create.ExecuteNonQueryAsync();
+        try
+        {
+            var builder = new NpgsqlConnectionStringBuilder(shared) { SearchPath = schema };
+            var settings = new Settings { MetadataProvider = "postgresql", PostgresConnectionString = builder.ConnectionString };
+            new PostgresDatabase(settings).Initialize();
+            var security = new SkillSecurityStore(settings);
+            security.Initialize();
+            using var start = new ManualResetEventSlim();
+            var tasks = Enumerable.Range(1, 8).Select(i => Task.Run(() =>
+            {
+                var hash = i.ToString("x64");
+                start.Wait();
+                return security.TryStage("one-name", i.ToString(), "Synthetic", hash,
+                    $"skill-staging/{hash}.zip", hash, DateTimeOffset.UtcNow.AddDays(1).ToString("O"), 1);
+            })).ToArray();
+            start.Set();
+            Assert.All(await Task.WhenAll(tasks), result => Assert.True(result));
+            await using var count = new NpgsqlCommand(
+                $"SELECT COUNT(*) FROM {schema}.skill_security_revisions WHERE ai_intake_revision=1", admin);
+            Assert.Equal(1L, await count.ExecuteScalarAsync());
+        }
+        finally
+        {
+            await using var drop = new NpgsqlCommand("DROP SCHEMA " + schema + " CASCADE", admin);
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
+    [PostgresFeedFact]
     public async Task ConcurrentFreshSchemaBootstrapSerializesAllMetadataStores()
     {
         var shared = Environment.GetEnvironmentVariable("PACKORY_TEST_POSTGRES");
-        if (string.IsNullOrWhiteSpace(shared)) return;
+        Assert.False(string.IsNullOrWhiteSpace(shared));
         var schema = "bootstrap_race_" + Guid.NewGuid().ToString("N")[..16];
         using var administrator = new NpgsqlConnection(shared);
         await administrator.OpenAsync();
@@ -51,11 +88,11 @@ public sealed class PostgresProviderTests
         }
     }
 
-    [Fact]
+    [PostgresFeedFact]
     public void ReadReplicaHealthRejectsUninitializedFutureAndIncompleteSchema()
     {
         var shared = Environment.GetEnvironmentVariable("PACKORY_TEST_POSTGRES");
-        if (string.IsNullOrWhiteSpace(shared)) return;
+        Assert.False(string.IsNullOrWhiteSpace(shared));
         var schema = "packory_health_" + Guid.NewGuid().ToString("N")[..16];
         using var administrator = new NpgsqlConnection(shared);
         administrator.Open();
@@ -94,11 +131,11 @@ public sealed class PostgresProviderTests
         }
     }
 
-    [Fact]
+    [PostgresFeedFact]
     public void PrivateCargoYanksAreTransactionalProviderScopedAndSurviveReopening()
     {
         var connection = Environment.GetEnvironmentVariable("PACKORY_TEST_POSTGRES");
-        if (string.IsNullOrWhiteSpace(connection)) return;
+        Assert.False(string.IsNullOrWhiteSpace(connection));
         var settings = new Settings
         {
             MetadataProvider = "postgresql",
@@ -143,11 +180,11 @@ public sealed class PostgresProviderTests
             item.Action == "unyank");
     }
 
-    [Fact]
+    [PostgresFeedFact]
     public void PersistsAllRegistryKindsAndTransactionalAudit()
     {
         var connection = Environment.GetEnvironmentVariable("PACKORY_TEST_POSTGRES");
-        if (string.IsNullOrWhiteSpace(connection)) return;
+        Assert.False(string.IsNullOrWhiteSpace(connection));
         var settings = new Settings
         {
             MetadataProvider = "postgresql",
@@ -248,10 +285,18 @@ public sealed class PostgresProviderTests
         Assert.Null(db.PackageOrigin("raw", rawName, "1.0.0"));
 
         var npm = "pg-" + suffix;
+        var npmBytes = "pg-npm-immutable"u8;
+        var npmDigest = Convert.ToBase64String(System.Security.Cryptography.SHA512.HashData(npmBytes));
         Assert.True(db.PutNpmVersion(npm, "1.0.0", "{\"name\":\"test\"}",
-            "test", new Dictionary<string, string> { ["latest"] = "1.0.0" }, "integration-writer"));
+            "test", new Dictionary<string, string> { ["latest"] = "1.0.0" }, "integration-writer",
+            npmDigest, npmBytes.Length));
         Assert.Single(db.NpmHosted(npm).Versions);
         Assert.Equal("1.0.0", db.NpmHosted(npm).Tags["latest"]);
+        Assert.Equal(new NpmDigest(npmDigest, npmBytes.Length, "hosted"), db.GetNpmDigest(npm, "1.0.0"));
+        Assert.False(db.UpsertNpmMirror(npm, "1.0.0", "test", npmDigest, npmBytes.Length));
+        Assert.True(db.UpsertNpmMirror(npm, "2.0.0", "test", npmDigest, npmBytes.Length));
+        Assert.False(db.UpsertNpmMirror(npm, "2.0.0", "test", npmDigest, npmBytes.Length + 1));
+        Assert.Equal(new NpmDigest(npmDigest, npmBytes.Length, "mirror"), db.NpmDigests(npm)["2.0.0"]);
 
         var skill = "test-" + suffix;
         Assert.True(db.AddSkill(skill, "1.0.0", "test", "integration-writer"));

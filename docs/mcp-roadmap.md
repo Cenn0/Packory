@@ -49,6 +49,7 @@ The browser job pins Node 22 and Playwright 1.62.1, serves the actual dashboard 
 | MCP-P5 | Per-feed MCP authorization and native installation guidance | Depends on MS2/E0 feed identity and scope model; list only readable feeds/revisions, authorize exact asset references and return adapter-correct install instructions; two same-name private feeds and revoked/OIDC/managed token tests |
 | MCP-P6 | Optional protocol feature decisions | For subscriptions, task/progress extensions, completions, sampling or elicitation, record a concrete Packory use case first; only advertise capabilities with implemented handlers and native positive/negative tests. No capability is enabled merely to increase a feature count |
 | MCP-P7 | Bound Skill-list database work and measure read capacity | Provider-side approval-first SQLite/PostgreSQL keyset pages, paginated list tool, bounded Skills Extension candidate scans and revocation tests are implemented (PR #100); **remaining:** independent capacity measurements on representative storage, large malformed-archive stress and approved-content hashing cost characterization before declaring the performance gate complete |
+| Local section prototype | Progressive Markdown retrieval in the approved global catalog | Native MCP tests compare a full resource read with section search plus read, and replay saved references and continuation offsets after revocation. Representative catalog performance and independent client acceptance remain open. |
 
 R5 depends on R2/R3/R6 identity and lifecycle contracts. P5 must not reinterpret a namespace-limited publishing token as a global catalog read token. The current global MCP endpoint rejects scoped managed tokens and excludes private feed records.
 
@@ -92,3 +93,11 @@ Recommended next implementation order: **R2b/R3/R6 → R4/R5; Q2/Q3 → Q4/Q5 �
 - [Official C# SDK](https://github.com/modelcontextprotocol/csharp-sdk)
 - [Pinned Registry OpenAPI 2025-12-01](https://github.com/modelcontextprotocol/registry/blob/11b7b0e274d518b6f449c5ee3518a6151d9848b9/docs/reference/api/openapi.yaml)
 - [Pinned generic Registry API](https://github.com/modelcontextprotocol/registry/blob/11b7b0e274d518b6f449c5ee3518a6151d9848b9/docs/reference/api/generic-registry-api.md)
+
+## Private build receipt discovery
+
+[Private build lookup](build-handoff.md#private-discovery) adds opt-in
+find_project_artifacts for an explicitly authorized OIDC reader of one
+private Raw feed. PACKORY_BUILD_DISCOVERY_ENABLED defaults to false.
+Managed feed readers use the CLI. The global catalog remains unchanged.
+Broader feed enumeration and native installation guidance remain open.

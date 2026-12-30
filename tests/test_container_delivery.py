@@ -62,6 +62,23 @@ class DeliveryTests(unittest.TestCase):
             self.assertIn((image['image'][8:], '/manifests/' + image['manifestDigest']), calls)
         self.assertEqual(10, len(calls))
 
+    def test_expected_upload_digests_bind_the_same_revision_manifests(self):
+        tag = '/manifests/sha-' + SHA
+        original = fixture()
+        pins = {image: m.digest(original[image][tag]) for image in m.IMAGES}
+        accepted = m.verify(SHA, reader(original, []), expected_manifest_digests=pins)
+        self.assertEqual(pins, {item['image'][8:]: item['manifestDigest'] for item in accepted['images']})
+
+        changed = fixture(lambda config: config['config']['Labels'].update(build='different'))
+        responses = {**original, m.IMAGES[1]: changed[m.IMAGES[1]]}
+        calls = []
+        with self.assertRaisesRegex(m.Blocked, 'published_manifest_digest_mismatch'):
+            m.verify(SHA, reader(responses, calls), expected_manifest_digests=pins)
+        self.assertEqual([tag], [path for image, path in calls if image == m.IMAGES[1]])
+
+        with self.assertRaisesRegex(m.Blocked, 'expected_manifest_digests_required'):
+            m.verify(SHA, reader(original, []), expected_manifest_digests={m.IMAGES[0]: pins[m.IMAGES[0]]})
+
     def test_wrong_source_root_and_wrong_platform_are_rejected(self):
         for change in (lambda x: x['config'].update(User='0'),
                        lambda x: x['config'].update(User='root'),

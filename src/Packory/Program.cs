@@ -28,6 +28,9 @@ settings.OidcAudience = Environment.GetEnvironmentVariable("PACKORY_OIDC_AUDIENC
 settings.OidcClientId = Environment.GetEnvironmentVariable("PACKORY_OIDC_CLIENT_ID") ?? settings.OidcClientId;
 settings.OidcClientSecret = RuntimeSecretFiles.Resolve("PACKORY_OIDC_CLIENT_SECRET", settings.OidcClientSecret);
 settings.OidcWebScope = Environment.GetEnvironmentVariable("PACKORY_OIDC_WEB_SCOPE") ?? settings.OidcWebScope;
+if (Environment.GetEnvironmentVariable("PACKORY_OIDC_POST_LOGOUT_REDIRECT_ENABLED") is { } logoutRedirect)
+    settings.OidcPostLogoutRedirectEnabled = bool.TryParse(logoutRedirect, out var redirectEnabled)
+        ? redirectEnabled : throw new InvalidOperationException("Invalid PACKORY_OIDC_POST_LOGOUT_REDIRECT_ENABLED.");
 if (bool.TryParse(Environment.GetEnvironmentVariable("PACKORY_BROWSER_NATIVE_PUBLISH_ENABLED"), out var browserPublish))
     settings.BrowserNativePublishEnabled = browserPublish;
 settings.TrustedProxyIp = Environment.GetEnvironmentVariable("PACKORY_TRUSTED_PROXY_IP") ?? settings.TrustedProxyIp;
@@ -87,6 +90,8 @@ if (bool.TryParse(Environment.GetEnvironmentVariable("PACKORY_SKILL_SECURITY_ENF
     settings.SkillSecurityEnforced = skillSecurity;
 if (bool.TryParse(Environment.GetEnvironmentVariable("PACKORY_MCP_ENABLED"), out var mcpEnabled))
     settings.McpEnabled = mcpEnabled;
+if (bool.TryParse(Environment.GetEnvironmentVariable("PACKORY_BUILD_DISCOVERY_ENABLED"), out var discoverBuilds))
+    settings.BuildDiscoveryEnabled = discoverBuilds;
 if (bool.TryParse(Environment.GetEnvironmentVariable("PACKORY_VALIDATION_ENABLED"), out var validationEnabled))
     settings.ValidationEnabled = validationEnabled;
 settings.ValidationExportDirectory = Environment.GetEnvironmentVariable("PACKORY_VALIDATION_EXPORT_DIRECTORY") ?? settings.ValidationExportDirectory;
@@ -198,6 +203,19 @@ if (settings.OidcEnabled)
             options.SignedOutCallbackPath = "/auth/signed-out";
             options.Events = new OpenIdConnectEvents
             {
+                OnRemoteFailure = context =>
+                {
+                    if (context.Failure is not (SecurityTokenInvalidAudienceException or
+                        AuthenticationFailureException { InnerException: null or SecurityTokenInvalidAudienceException }))
+                        return Task.CompletedTask;
+
+                    context.HandleResponse();
+                    context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                    context.Response.Headers.CacheControl = "no-store";
+                    context.Response.ContentType = "text/plain; charset=utf-8";
+                    return context.Response.WriteAsync("Sign-in could not be completed. Return to Packory and start sign-in again.",
+                        context.HttpContext.RequestAborted);
+                },
                 OnTicketReceived = context =>
                 {
                     if (context.Principal is { } verified)
@@ -211,7 +229,12 @@ if (settings.OidcEnabled)
                 },
                 OnRedirectToIdentityProviderForSignOut = context =>
                 {
-                    context.ProtocolMessage.PostLogoutRedirectUri = settings.Base + "/auth/signed-out";
+                    // Identify the browser client when redirecting without an ID token hint.
+                    context.ProtocolMessage.ClientId = context.Options.ClientId;
+                    if (settings.OidcPostLogoutRedirectEnabled)
+                        context.ProtocolMessage.PostLogoutRedirectUri = settings.Base + "/auth/signed-out";
+                    else
+                        context.ProtocolMessage.RemoveParameter(OpenIdConnectParameterNames.PostLogoutRedirectUri);
                     return Task.CompletedTask;
                 }
             };
@@ -261,6 +284,7 @@ builder.Services.AddSingleton<IDatabaseConnectorExecutor, IsolatedDatabaseConnec
 builder.Services.AddSingleton<DatabaseConnectorService>();
 builder.Services.AddSingleton<ModelCatalogStore>();
 builder.Services.AddSingleton<Microsoft.Extensions.Options.IConfigureOptions<McpServerOptions>, PackoryMcpOptionsConfigurator>();
+builder.Services.AddSingleton<McpSkillRankedWindows>();
 builder.Services.AddSingleton<SkillScanCoordinator>();
 builder.Services.AddHostedService(provider => provider.GetRequiredService<SkillScanCoordinator>());
 if (settings.McpEnabled)
@@ -271,6 +295,7 @@ if (settings.McpEnabled)
             options.SessionMode = HttpServerSessionMode.StatefulForInitializeClients;
         })
         .WithTools<PackoryMcpTools>()
+        .WithTools<McpSkillSectionTools>()
         .WithTools<PackorySkillQualityTools>()
         .WithTools<McpRegistryMcpTools>()
         .WithTools<McpConnectorMcpTools>()
@@ -278,6 +303,8 @@ if (settings.McpEnabled)
         .WithResources<PackoryMcpResources>()
         .WithResources<McpRegistryMcpResources>()
         .WithPrompts<PackoryMcpPrompts>();
+    if (settings.BuildDiscoveryEnabled)
+        mcpBuilder.WithTools<ProjectBuildTools>();
     if (settings.ValidationEnabled)
         mcpBuilder.WithTools<PackoryValidationMcpTools>();
 }
@@ -521,11 +548,26 @@ if (settings.OidcWebEnabled)
             [BrowserSso.OidcScheme]));
     app.MapPost("/auth/logout", async (HttpContext ctx, IAntiforgery antiforgery) =>
     {
+        ctx.Response.Headers.CacheControl = "no-store";
         var authenticated = await ctx.AuthenticateAsync(BrowserSso.CookieScheme);
         if (!authenticated.Succeeded) return Results.Unauthorized();
         if (!await antiforgery.IsRequestValidAsync(ctx)) return Results.BadRequest();
-        return Results.SignOut(new AuthenticationProperties { RedirectUri = "/" },
-            [BrowserSso.CookieScheme, BrowserSso.OidcScheme]);
+
+        var properties = new AuthenticationProperties { RedirectUri = "/" };
+        if (ctx.Request.Headers["X-Packory-Browser"].ToString() != "1")
+            return Results.SignOut(properties, [BrowserSso.CookieScheme, BrowserSso.OidcScheme]);
+
+        // The dashboard navigates after receiving the handler-generated URL.
+        // This keeps its CSRF-protected POST entirely on the Packory origin.
+        await ctx.SignOutAsync(BrowserSso.CookieScheme);
+        await ctx.SignOutAsync(BrowserSso.OidcScheme, properties);
+        var destination = ctx.Response.Headers.Location.ToString();
+        ctx.Response.Headers.Remove("Location");
+        if (destination.Length == 0) destination = "/";
+        if (destination != "/" && (!Uri.TryCreate(destination, UriKind.Absolute, out var provider) ||
+            provider.Scheme != Uri.UriSchemeHttps || provider.UserInfo.Length != 0))
+            return Results.StatusCode(StatusCodes.Status502BadGateway);
+        return Results.Json(new { redirect = destination }, statusCode: StatusCodes.Status200OK);
     });
 }
 else
@@ -562,10 +604,14 @@ app.MapGet("/api/auth/capabilities", (Settings cfg, HttpContext ctx) =>
         canWrite = write, canAdmin = admin });
 }).RequireRateLimiting("publish");
 app.MapGet("/health/live", () => Results.Ok(new { status = "live" }));
-app.MapGet("/health/ready", (IPackageDatabase db, ArtifactRecovery recovery) =>
+app.MapGet("/health/ready", (IPackageDatabase db, ArtifactRecovery recovery, BlobStore blobs) =>
 {
     if (activeSettings.RecoveryMaintenance || (!readerInstance && !startupLease.IsHeld()) || !db.IsHealthy())
         return Results.Json(new { status = "maintenance-or-lease-lost" },
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+
+    if (!readerInstance && activeSettings.BlobProvider == "filesystem" && !blobs.IsFilesystemAvailable())
+        return Results.Json(new { status = "blob-filesystem-unavailable" },
             statusCode: StatusCodes.Status503ServiceUnavailable);
 
     var missing = recovery.MissingHostedCount();

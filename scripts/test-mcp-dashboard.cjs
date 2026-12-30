@@ -7,6 +7,7 @@
 // browser can be selected with PACKORY_CHROMIUM_EXECUTABLE.
 // Optional: PACKORY_DASHBOARD_SCREENSHOT=/absolute/path/mobile.png
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const http = require('node:http');
 const path = require('node:path');
@@ -126,7 +127,8 @@ function classify(url, request) {
   if (pathname === '/auth/session') kind = 'session';
   else if (pathname === '/api/auth/capabilities') kind = 'capabilities';
   else if (pathname === '/api/packages') kind = 'catalog';
-  else if (pathname === '/api/skills') kind = 'skills';
+  else if (pathname === '/api/skills') kind = request.method() === 'POST' ? 'skill-import' : 'skills';
+  else if (pathname === '/api/skills/review-status') kind = 'skill-receipt';
   else if (pathname === '/api/security/skills') kind = 'security';
   else if (pathname === '/api/security/status') kind = 'security-status';
   else if (pathname === '/api/admin/tokens') kind = 'managed-tokens';
@@ -161,7 +163,7 @@ function classify(url, request) {
     browserHeader: request.headers()['x-packory-browser'] || '',
     csrfHeader: request.headers()['x-packory-csrf'] || '',
     rawBody: request.postData(),
-    body: ['POST', 'PUT'].includes(request.method()) ? request.postDataJSON() : null };
+    body: ['POST', 'PUT'].includes(request.method()) && kind !== 'skill-import' ? request.postDataJSON() : null };
 }
 
 async function serveAssets() {
@@ -494,6 +496,126 @@ async function layoutScenario(h) {
   }
 }
 
+async function nativePublisherScenario(h, origin) {
+  await h.page.locator('#nav-publish').waitFor({ state: 'visible' });
+  await h.page.locator('#nav-publish').click();
+  const nativeCalls = [];
+  const nativePath = pathname => pathname.startsWith('/v2/') ||
+    /^(?:\/feeds\/[a-z0-9-]+)?\/(?:nuget\/v3\/push|npm\/.*|cargo\/api\/v1\/crates\/new|pypi\/legacy\/|maven\/.*|raw\/.*|api\/go\/modules)$/.test(pathname);
+  await h.page.route(url => url.origin === origin && nativePath(url.pathname), async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const call = { pathname: url.pathname, search: url.searchParams, method: request.method(),
+      headers: request.headers(), bytes: request.postDataBuffer() || Buffer.alloc(0) };
+    nativeCalls.push(call);
+    const startingOci = call.method === 'POST' && call.pathname.endsWith('/blobs/uploads/');
+    await route.fulfill({ status: startingOci ? 202 : 201,
+      headers: startingOci ? { Location: origin + call.pathname + 'synthetic-session' } : {},
+      contentType: 'application/json', body: '{}' });
+  });
+  const fixture = Buffer.from('synthetic native browser publisher fixture');
+  const upload = async (kind, privateFeed, data = {}) => {
+    await h.page.locator('#publish-kind').selectOption(kind);
+    await h.page.locator('#publish-feed').selectOption(privateFeed ? 'private' : '');
+    if (privateFeed) await h.page.locator('#publish-feed-id').fill('demo-feed');
+    if (kind === 'oci') await h.page.locator('#publish-oci-mode').selectOption(data.mode || 'blob');
+    if (data.name) await h.page.locator('#publish-name').fill(data.name);
+    if (data.version) await h.page.locator('#publish-version').fill(data.version);
+    if (data.path) await h.page.locator('#publish-path').fill(data.path);
+    if (data.media && await h.page.locator('#publish-media').isVisible())
+      await h.page.locator('#publish-media').fill(data.media);
+    if (data.metadata) await h.page.locator('#publish-metadata').fill(JSON.stringify(data.metadata));
+    if (kind !== 'oci' || data.mode !== 'manifest')
+      await h.page.locator('#publish-file').setInputFiles({ name: data.file || kind + '.bin',
+        mimeType: data.media || 'application/octet-stream', buffer: fixture });
+    if (kind === 'go') await h.page.locator('#publish-second-file').setInputFiles({
+      name: 'go.mod', mimeType: 'text/plain', buffer: Buffer.from('module example.test/demo\n') });
+    const before = nativeCalls.length;
+    await h.page.locator('#publish-submit').click();
+    await h.page.locator('#publish-result').getByText(/^Published/).waitFor();
+    const calls = nativeCalls.slice(before);
+    assert.ok(calls.length >= 1, `${kind} did not call a native endpoint`);
+    for (const call of calls) {
+      assert.equal(call.headers['x-packory-browser'], '1', `${kind} omitted browser opt-in`);
+      assert.equal(call.headers['x-packory-csrf'], 'synthetic-csrf-token', `${kind} omitted CSRF`);
+      assert.equal(call.headers.authorization, undefined, `${kind} unexpectedly used a Bearer token`);
+      assert.equal(call.pathname.startsWith('/feeds/demo-feed/') || call.pathname.startsWith('/v2/feeds/demo-feed/'), privateFeed,
+        `${kind} used the wrong feed scope`);
+    }
+    return calls;
+  };
+  for (const privateFeed of [false, true]) {
+    const root = privateFeed ? '/feeds/demo-feed' : '';
+    let calls = await upload('nuget', privateFeed, { file: 'demo.nupkg' });
+    assert.equal(calls[0].pathname, root + '/nuget/v3/push');
+    assert.equal(calls[0].method, 'PUT');
+    assert.match(calls[0].bytes.toString('latin1'), /name="package"/);
+
+    calls = await upload('npm', privateFeed, { name: '@synthetic/demo', version: '1.0.0', file: 'demo-1.0.0.tgz' });
+    assert.equal(decodeURIComponent(calls[0].pathname), root + '/npm/@synthetic/demo');
+    const npm = JSON.parse(calls[0].bytes.toString('utf8'));
+    assert.equal(npm.versions['1.0.0'].name, '@synthetic/demo');
+    assert.deepEqual(Buffer.from(npm._attachments['demo-1.0.0.tgz'].data, 'base64'), fixture);
+    assert.equal(npm.versions['1.0.0'].dist.integrity,
+      'sha512-' + crypto.createHash('sha512').update(fixture).digest('base64'));
+
+    calls = await upload('cargo', privateFeed, { name: 'synthetic-demo', version: '1.0.0', file: 'synthetic-demo-1.0.0.crate',
+      metadata: { name: 'synthetic-demo', vers: '1.0.0', deps: [], features: {} } });
+    assert.equal(calls[0].pathname, root + '/cargo/api/v1/crates/new');
+    const cargo = calls[0].bytes;
+    const metadataLength = cargo.readUInt32LE(0);
+    assert.equal(JSON.parse(cargo.subarray(4, 4 + metadataLength).toString()).name, 'synthetic-demo');
+    assert.equal(cargo.readUInt32LE(4 + metadataLength), fixture.length);
+    assert.deepEqual(cargo.subarray(8 + metadataLength), fixture);
+
+    calls = await upload('pypi', privateFeed, { name: 'synthetic-demo', version: '1.0.0', file: 'synthetic_demo-1.0.0-py3-none-any.whl' });
+    assert.equal(calls[0].pathname, root + '/pypi/legacy/');
+    assert.match(calls[0].bytes.toString('latin1'), /name="sha256_digest"/);
+    assert.ok(calls[0].bytes.toString('latin1').includes(crypto.createHash('sha256').update(fixture).digest('hex')));
+
+    calls = await upload('maven', privateFeed, { path: 'org/synthetic/demo/1.0.0/demo-1.0.0.pom', file: 'demo-1.0.0.pom', media: 'application/xml' });
+    assert.equal(calls[0].pathname, root + '/maven/org/synthetic/demo/1.0.0/demo-1.0.0.pom');
+    assert.deepEqual(calls[0].bytes, fixture);
+
+    calls = await upload('go', privateFeed, { name: 'example.test/demo', version: 'v1.0.0', file: 'demo.zip' });
+    assert.equal(calls[0].pathname, root + '/api/go/modules');
+    assert.match(calls[0].bytes.toString('latin1'), /name="module"/);
+    assert.match(calls[0].bytes.toString('latin1'), /name="mod"/);
+
+    calls = await upload('raw', privateFeed, { name: 'synthetic.demo', version: '1.0.0', file: 'demo.txt', media: 'text/plain' });
+    assert.equal(calls[0].pathname, root + '/raw/synthetic.demo/1.0.0');
+    assert.deepEqual(calls[0].bytes, fixture);
+
+    calls = await upload('oci', privateFeed, { name: 'synthetic/repo', file: 'layer.blob', mode: 'blob' });
+    const ociRoot = '/v2/' + (privateFeed ? 'feeds/demo-feed/' : '') + 'synthetic/repo';
+    assert.equal(calls[0].pathname, ociRoot + '/blobs/uploads/');
+    assert.equal(calls[0].method, 'POST');
+    assert.equal(calls[1].pathname, ociRoot + '/blobs/uploads/synthetic-session');
+    assert.equal(calls[1].search.get('digest'), 'sha256:' + crypto.createHash('sha256').update(fixture).digest('hex'));
+    assert.deepEqual(calls[1].bytes, fixture);
+
+    calls = await upload('oci', privateFeed, { name: 'synthetic/repo', version: 'v1', mode: 'manifest',
+      media: 'application/vnd.oci.image.manifest.v1+json', metadata: { schemaVersion: 2, mediaType: 'application/vnd.oci.image.manifest.v1+json', config: {}, layers: [] } });
+    assert.equal(calls[0].pathname, ociRoot + '/manifests/v1');
+    assert.equal(JSON.parse(calls[0].bytes.toString()).schemaVersion, 2);
+  }
+  await h.page.locator('#publish-kind').selectOption('raw');
+  await h.page.locator('#publish-feed').selectOption('private');
+  for (const invalid of ['1demo', 'demo-', 'ab']) {
+    await h.page.locator('#publish-feed-id').fill(invalid);
+    assert.equal(await h.page.locator('#publish-feed-id').evaluate(input => input.checkValidity()), false,
+      `invalid feed ID ${invalid} was accepted by the form`);
+  }
+  const globalCalls = await upload('raw', false, {
+    name: 'scope-change', version: '1.0.0', media: 'application/octet-stream'
+  });
+  assert.deepEqual(globalCalls.map(call => call.pathname), ['/raw/scope-change/1.0.0']);
+  assert.equal(await h.page.locator('#publish-feed-id').isDisabled(), true);
+  await h.page.locator('#publish-feed').selectOption('private');
+  assert.equal(await h.page.locator('#publish-feed-id').isEnabled(), true);
+  assert.equal(await h.page.locator('#publish-feed-id').evaluate(input => input.checkValidity()), false);
+}
+
 async function main() {
   let assets, browser, active = 'startup', passed = 0;
   try {
@@ -609,6 +731,49 @@ async function main() {
       assert.equal(await h.page.locator('#nav-reviews').isVisible(), false);
       assert.ok(h.calls.some(x => x.kind === 'capabilities' && x.authorization === `Bearer ${newToken}`));
     });
+    await scenario('native publisher rejects empty private scope without falling back globally', defaultReply, async h => {
+      await h.page.locator('a[href="#settings"][data-route]').click();
+      await h.page.locator('#token').fill(oldToken);
+      await h.page.locator('#token').press('Tab');
+      await h.page.locator('#nav-publish').waitFor({ state: 'visible' });
+      await h.page.locator('#nav-publish').click();
+      const nativePaths = [];
+      await h.page.route(url => /^\/(?:feeds\/|raw\/|v2\/)/.test(url.pathname), async route => {
+        nativePaths.push(new URL(route.request().url()).pathname);
+        await route.fulfill({ status: 201, body: '' });
+      });
+      // Call the actual app function to bypass native HTML form validation.
+      async function publish(kind, destination, id) {
+        return h.page.evaluate(async ({ kind, destination, id }) => {
+          document.getElementById('publish-kind').value = kind;
+          document.getElementById('publish-feed').value = destination;
+          document.getElementById('publish-feed-id').value = id;
+          document.getElementById('publish-name').value = 'demo';
+          document.getElementById('publish-version').value = '1.0';
+          document.getElementById('publish-oci-mode').value = 'manifest';
+          document.getElementById('publish-metadata').value = '{"schemaVersion":2}';
+          const transfer = new DataTransfer();
+          transfer.items.add(new File(['fixture'], 'demo.bin'));
+          document.getElementById('publish-file').files = transfer.files;
+          try { await publishSelectedPackage(); return 'published'; }
+          catch (error) { return error.message; }
+        }, { kind, destination, id });
+      }
+      for (const kind of ['raw', 'oci']) {
+        for (const id of ['', '   ', '../global', 'a', 'UPPER', '1team', 'ab', 'team-']) {
+          assert.equal(await publish(kind, 'private', id), 'Invalid feed ID');
+        }
+      }
+      assert.deepEqual(nativePaths, [], 'invalid private scope must issue no native request');
+      assert.equal(await publish('raw', 'private', '  team1  '), 'published');
+      assert.equal(await publish('oci', 'private', 'team-demo'), 'published');
+      assert.equal(await publish('raw', '', 'stale-private-id'), 'published');
+      assert.equal(await publish('oci', '', 'stale-private-id'), 'published');
+      assert.deepEqual(nativePaths, [
+        '/feeds/team1/raw/demo/1.0', '/v2/feeds/team-demo/demo/manifests/1.0',
+        '/raw/demo/1.0', '/v2/demo/manifests/1.0'
+      ]);
+    });
     await scenario('browser SSO session and CSRF headers', call => {
       if (call.kind === 'session')
         return { enabled: true, authenticated: true, role: 'admin', csrfToken: 'synthetic-csrf-token' };
@@ -629,6 +794,180 @@ async function main() {
       assert.equal(put.browserHeader, '1');
       assert.equal(put.csrfHeader, 'synthetic-csrf-token');
       assert.equal(put.authorization, '', 'browser session must not synthesize bearer tokens');
+    });
+    await scenario('logout discards a pending skill receipt and ignores a late native 401', call => {
+      if (call.kind === 'session')
+        return { enabled: true, authenticated: true, role: 'admin', csrfToken: 'synthetic-csrf-token' };
+      if (call.kind === 'skill-import')
+        return { name: 'previous-import', version: '1.0.0', status: 'QUEUED', reviewReceipt: archiveDigest };
+      return defaultReply(call);
+    }, async h => {
+      await h.text('sso-status', 'Signed in · admin');
+      await h.page.locator('#nav-publish').waitFor({ state: 'visible' });
+      const oldImport = h.holdNext('skill-import');
+      await h.page.locator('#upload').dispatchEvent('submit', { bubbles: true, cancelable: true });
+      await oldImport.seen;
+      const nativeSeen = deferred(), releaseNative = deferred();
+      await h.page.route(assets.origin + '/nuget/v3/push', async route => {
+        nativeSeen.resolve();
+        await releaseNative.promise;
+        await route.fulfill({ status: 401, contentType: 'application/json', body: '{}' });
+      });
+      const nativeResult = h.page.evaluate(() =>
+        nativePublish('/nuget/v3/push', { method: 'PUT' }).then(() => null, error => error.message));
+      await nativeSeen.promise;
+      const sessionsBeforeLogout = h.calls.filter(call => call.kind === 'session').length;
+      const release = deferred();
+      const provider = 'https://identity.example.invalid/end-session';
+      await h.page.route(provider, route => route.fulfill({ contentType: 'text/html', body: '<title>Provider logout</title>' }));
+      await h.page.route(assets.origin + '/auth/logout', async route => {
+        await release.promise;
+        await route.fulfill({ json: { redirect: provider } });
+      });
+      try {
+        const [request] = await Promise.all([
+          h.page.waitForRequest(assets.origin + '/auth/logout'),
+          h.page.locator('#sso-logout').click(),
+        ]);
+        assert.equal(request.method(), 'POST');
+        assert.equal(request.isNavigationRequest(), false);
+        assert.equal(request.headers()['x-packory-browser'], '1');
+        assert.equal(request.headers()['x-packory-csrf'], 'synthetic-csrf-token');
+        assert.equal(request.headers().authorization, undefined);
+        assert.equal(await h.page.locator('#sso-status').textContent(), 'Signing out…');
+        assert.equal(await h.page.locator('#nav-publish').isVisible(), false);
+        assert.equal(await h.page.locator('#nav-reviews').isVisible(), false);
+        assert.equal(await h.page.locator('#sso-logout').isVisible(), false);
+        assert.equal(await h.page.locator('#sso-login').isVisible(), false);
+        releaseNative.resolve();
+        assert.equal(await nativeResult, 'HTTP 401');
+        assert.equal(h.calls.filter(call => call.kind === 'session').length, sessionsBeforeLogout);
+        assert.equal(await h.page.locator('#sso-status').textContent(), 'Signing out…');
+        await oldImport.release();
+        assert.equal(await h.page.locator('#upload-result').textContent(), '');
+        const receipt = h.page.locator('#publisher-review-receipt');
+        assert.equal(await receipt.inputValue(), '');
+        await receipt.evaluate((input, value) => { input.value = value; }, fileDigest);
+        const upload = h.page.locator('#upload'), review = h.page.locator('#publisher-review-form');
+        assert.equal(await upload.locator('button[type="submit"]').isDisabled(), true);
+        assert.equal(await review.locator('button[type="submit"]').isDisabled(), true);
+        await upload.dispatchEvent('submit', { bubbles: true, cancelable: true });
+        await review.dispatchEvent('submit', { bubbles: true, cancelable: true });
+        assert.equal(h.calls.filter(call => call.kind === 'skill-import').length, 1);
+        assert.equal(h.calls.filter(call => call.kind === 'skill-receipt').length, 0);
+        await h.healthy();
+        const arrived = h.page.waitForURL(provider);
+        release.resolve();
+        await arrived;
+        assert.equal(await h.page.title(), 'Provider logout');
+      } finally {
+        releaseNative.resolve();
+        release.resolve();
+      }
+    });
+    let publisherCsrf = 'synthetic-csrf-first-session';
+    await scenario('a refreshed same-role session discards previous publisher answers', call => {
+      if (call.kind === 'session')
+        return { enabled: true, authenticated: true, role: 'admin', csrfToken: publisherCsrf };
+      if (call.kind === 'skill-import') {
+        const previous = call.csrfHeader === 'synthetic-csrf-first-session';
+        return { name: previous ? 'previous-import' : 'current-import', version: '1.0.0',
+          status: 'QUEUED', reviewReceipt: previous ? archiveDigest : fileDigest };
+      }
+      if (call.kind === 'skill-receipt')
+        return { name: 'previous-review', version: '1.0.0', state: 'QUEUED', sha256: archiveDigest, history: [] };
+      return defaultReply(call);
+    }, async h => {
+      await h.text('sso-status', 'Signed in · admin');
+      await h.page.locator('#nav-publish').waitFor({ state: 'visible' });
+      const form = h.page.locator('#upload');
+      const receipt = h.page.locator('#publisher-review-receipt');
+      const submit = form.locator('button[type="submit"]');
+      const oldImport = h.holdNext('skill-import');
+      const oldReview = h.holdNext('skill-receipt');
+      await form.dispatchEvent('submit', { bubbles: true, cancelable: true });
+      await oldImport.seen;
+      await receipt.fill(archiveDigest);
+      await h.page.locator('#publisher-review-form').dispatchEvent('submit', { bubbles: true, cancelable: true });
+      await oldReview.seen;
+
+      publisherCsrf = 'synthetic-csrf-second-session';
+      const sessionReply = h.holdNext('session');
+      const refresh = h.page.evaluate(() => loadSso());
+      await sessionReply.seen;
+      const reviewForm = h.page.locator('#publisher-review-form');
+      const reviewSubmit = reviewForm.locator('button[type="submit"]');
+      assert.equal(await submit.isDisabled(), true);
+      assert.equal(await reviewSubmit.isDisabled(), true);
+      try {
+        await receipt.fill(archiveDigest);
+        await form.dispatchEvent('submit', { bubbles: true, cancelable: true });
+        await reviewForm.dispatchEvent('submit', { bubbles: true, cancelable: true });
+      } finally {
+        await sessionReply.release();
+      }
+      await refresh;
+      assert.equal(h.calls.filter(call => call.kind === 'skill-import').length, 1);
+      assert.equal(h.calls.filter(call => call.kind === 'skill-receipt').length, 1);
+      assert.equal(await submit.isDisabled(), false);
+      assert.equal(await reviewSubmit.isDisabled(), false);
+      assert.equal(await receipt.inputValue(), '');
+      await receipt.fill(archiveDigest);
+      const currentImport = h.holdNext('skill-import');
+      await form.dispatchEvent('submit', { bubbles: true, cancelable: true });
+      assert.equal((await currentImport.seen).csrfHeader, publisherCsrf);
+
+      await oldImport.release();
+      await oldReview.release();
+      assert.equal(await h.page.locator('#upload-result').locator('input').count(), 0);
+      assert.equal(await h.page.locator('#publisher-review-result').textContent(), '');
+      assert.equal(await submit.isDisabled(), true);
+      await currentImport.release();
+      await h.drained();
+      await h.text('upload-result', 'Queued current-import@1.0.0');
+      assert.equal(await receipt.inputValue(), fileDigest);
+      assert.equal(await submit.isDisabled(), false);
+    });
+    await scenario('native web publisher wire contracts', call => {
+      if (call.kind === 'session')
+        return { enabled: true, authenticated: true, role: 'admin', csrfToken: 'synthetic-csrf-token' };
+      return defaultReply(call);
+    }, h => nativePublisherScenario(h, assets.origin));
+    await scenario('read-only SSO hides publishing', call => {
+      if (call.kind === 'session')
+        return { enabled: true, authenticated: true, role: 'read', csrfToken: 'synthetic-csrf-token' };
+      return defaultReply(call);
+    }, async h => {
+      await h.text('sso-status', 'Signed in · read');
+      assert.equal(await h.page.locator('#nav-publish').isVisible(), false);
+      await h.page.goto(assets.origin + '/#publish');
+      await h.page.locator('#publish-file').setInputFiles({ name: 'denied.nupkg',
+        mimeType: 'application/octet-stream', buffer: Buffer.from('synthetic') });
+      await h.page.locator('#publish-submit').click();
+      assert.equal(await h.page.locator('#publish-result').textContent(), '');
+      assert.equal(h.calls.some(x => x.pathname === '/nuget/v3/push'), false);
+    });
+    let publisherSessionActive = true;
+    await scenario('expired browser publisher session requests sign-in', call => {
+      if (call.kind === 'session') return publisherSessionActive
+        ? { enabled: true, authenticated: true, role: 'admin', csrfToken: 'synthetic-csrf-token' }
+        : { enabled: true, authenticated: false, role: 'none' };
+      return defaultReply(call);
+    }, async h => {
+      await h.page.locator('#nav-publish').waitFor({ state: 'visible' });
+      await h.page.route(url => url.origin === assets.origin && url.pathname === '/raw/synthetic-expired/1',
+        route => route.fulfill({ status: 401, contentType: 'application/json', body: '{}' }));
+      await h.page.locator('#nav-publish').click();
+      await h.page.locator('#publish-kind').selectOption('raw');
+      await h.page.locator('#publish-name').fill('synthetic-expired');
+      await h.page.locator('#publish-version').fill('1');
+      await h.page.locator('#publish-file').setInputFiles({ name: 'expired.txt',
+        mimeType: 'text/plain', buffer: Buffer.from('synthetic expiry test') });
+      publisherSessionActive = false;
+      await h.page.locator('#publish-submit').click();
+      await h.page.locator('#publish-result').getByText('Sign-in expired.', { exact: false }).waitFor();
+      assert.equal(await h.page.locator('#nav-publish').isVisible(), false);
+      assert.match(await h.page.locator('#sso-status').textContent(), /Not signed in/);
     });
     await scenario('review decision binds digest and clears stale quality', defaultReply, async h => {
       await h.page.locator('a[href="#settings"][data-route]').click();

@@ -12,3 +12,7 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+  - package-ecosystem: docker
+    directory: "/workers/skillspector"
+    schedule:
+      interval: weekly

@@ -112,6 +112,7 @@ public static class McpArtifactCatalog
             ? new NpgsqlConnection(settings.PostgresConnectionString)
             : new SqliteConnection(new SqliteConnectionStringBuilder
             {
+                Pooling = Database.UseConnectionPooling,
                 DataSource = Path.Combine(Path.GetFullPath(settings.DataDirectory), "packory.sqlite"),
                 Mode = SqliteOpenMode.ReadOnly,
                 Cache = SqliteCacheMode.Shared

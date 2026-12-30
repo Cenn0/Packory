@@ -67,6 +67,11 @@ Priority P0 = data-loss/security/release blocking; P1 = core platform; P2 = exte
 | M1.5 | Migrate SQLite/filesystem to PostgreSQL/S3 from an unchanged source, validate every hash, exercise rollback | Clean staging migration and rollback |
 | M1.6 | Verify stored references across NuGet/npm/Cargo/PyPI/OCI/Skills; quarantine retention; GC only after proven reachability | Integrity job + corrupted/missing cases |
 
+Acceptance for the global npm and NuGet integrity paths includes SQLite and
+PostgreSQL schema upgrade, mirror reads after mutable metadata eviction,
+identical and changed upstream bytes on refetch, and hosted NuGet pages
+containing only metadata from packages verified against the recorded digest.
+
 **Exit:** all provider-specific tests and actual restore pass. No active-active write release before MS1.
 
 ### MS2 — Unified artifact/feed control plane (P0/P1)

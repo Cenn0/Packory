@@ -73,6 +73,11 @@ public sealed class ArtifactRecovery(Settings settings, IPackageDatabase databas
     {
         "feed-nuget" => FeedPublicationCommitted(pending),
         "feed-raw" or "feed-maven" or "feed-go" or "feed-npm" or "feed-cargo" or "feed-pypi" or "feed-oci" => FeedAssetCommitted(pending),
+        "npm-mirror" when Names.Npm(pending.Name) && Names.Version(pending.Version) &&
+            pending.Key == NpmEndpoints.NpmKey(pending.Name, pending.Version) =>
+            database.PackageOrigin("npm", pending.Name, pending.Version) == "mirror" &&
+            database.GetNpmDigest(pending.Name, pending.Version) is { Origin: "mirror", Size: > 0 } digest &&
+            NugetDigest.Valid(digest.Sha512),
         "go" when GoModuleBundle.ValidCoordinates(pending.Name, pending.Version) &&
             pending.Key == GoModuleBundle.Key(pending.Name, pending.Version) =>
             database.GetGoModule(pending.Name, pending.Version) is not null,
@@ -114,9 +119,10 @@ public sealed class ArtifactRecovery(Settings settings, IPackageDatabase databas
             string.Equals(FeedAssetEntry.BlobKey(asset), pending.Key, StringComparison.Ordinal);
     }
 
-    public string State(PendingPublication pending)
+    public string State(PendingPublication pending) => State(pending, blobs.Contains(pending.Key));
+
+    internal string State(PendingPublication pending, bool exists)
     {
-        var exists = blobs.Contains(pending.Key);
         var committed = MetadataCommitted(pending);
         return (exists, committed) switch
         {

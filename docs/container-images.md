@@ -22,7 +22,8 @@ Both images are built from the **same exact CI-tested commit**. The workflow
 validates that the Packory process starts, responds to liveness and readiness
 checks, and that the worker image contains the expected scanner executable.
 It assigns the `org.opencontainers.image.source` and `revision` OCI labels
-and publishes both full-SHA tags before moving `main`.
+and stages each smoke-tested Docker image as compressed OCI content. Skopeo
+uploads both full-SHA tags with their staged manifest digests preserved.
 
 **Use matching SHA tags for repeatable deployments**; updates of two
 separate GHCR images are not atomic. For exact artifact reproducibility, pin
@@ -85,13 +86,17 @@ access to that package. Verify each package's visibility separately: a public
 Git repository does **not** guarantee anonymous pulls from an existing
 private GHCR package. The workflow performs authenticated SHA-tag read-back,
 then requires **anonymous delivery of both complete images** before moving
-either `main` tag. A credential-free Python OCI reader retrieves each manifest,
+either `main` tag. The workflow supplies the uploaded manifest digest for each
+image, so an anonymously observed replacement blocks promotion even if it
+carries the same revision label. A credential-free Python OCI reader retrieves each manifest,
 config and every compressed layer directly from GHCR and hashes the received
 bytes against the exact descriptors. Local Docker layer caches cannot satisfy
 this check. It verifies the expected source/revision labels and the declared
 non-root user, then rereads the manifest by digest. Private/unreadable,
 truncated, corrupt, wrong-revision or unexpected-platform images block mutable
-tag promotion. The admitted profile is a single Linux/amd64 image manifest;
+tag promotion. After both SHA images pass, Skopeo copies each verified
+manifest by digest to its `main` tag. An authenticated read-back must report
+the same digest. The admitted profile is a single Linux/amd64 image manifest;
 future multi-platform indexes need their own verification before enabling them.
 
 A sanitized `container-delivery-<SHA>-<attempt>` Actions artifact records the

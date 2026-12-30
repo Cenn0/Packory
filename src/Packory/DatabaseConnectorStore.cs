@@ -20,6 +20,7 @@ public sealed class DatabaseConnectorStore(Settings settings, DatabaseConnectorP
             ? new NpgsqlConnection(settings.PostgresConnectionString)
             : new SqliteConnection(new SqliteConnectionStringBuilder
             {
+                Pooling = Database.UseConnectionPooling,
                 DataSource = Path.Combine(Path.GetFullPath(settings.DataDirectory), "packory.sqlite"),
                 Mode = SqliteOpenMode.ReadWriteCreate, Cache = SqliteCacheMode.Shared
             }.ToString());

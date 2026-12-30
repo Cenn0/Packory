@@ -6,6 +6,8 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 jobs:
   privacy:
     name: Public source and Git identity privacy
@@ -15,6 +17,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ env.SOURCE_SHA }}
+      - name: Verify checked-out source revision
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
       - name: Self-test privacy scanner
         run: python3 -m unittest discover -s tests -p test_public_privacy.py -v
       - name: Check tracked source and checked-out commit identity
@@ -27,6 +33,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ env.SOURCE_SHA }}
+      - name: Verify checked-out source revision
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         with:
           dotnet-version: 10.0.x
@@ -40,7 +50,7 @@ jobs:
         run: python3 -m unittest discover -s tests -p test_oci_recovery_harness.py -v
       - name: Verify OCI upload recovery after actual SIGKILL and TCP disconnect
         run: python3 scripts/smoke_oci_recovery.py
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           package-manager-cache: false
@@ -107,15 +117,17 @@ jobs:
         run: python3 -m unittest discover -s tests -p test_capability_consistency.py -v
       - name: Validate shell smoke scripts
         run: bash -n scripts/smoke-nuget.sh scripts/smoke-npm.sh scripts/smoke-hosted.sh scripts/smoke-ecosystems.sh scripts/smoke-oci-docker.sh scripts/smoke-oci-helm.sh scripts/smoke-raw.sh scripts/smoke-maven.sh scripts/smoke-maven-deploy.sh scripts/smoke-go.sh scripts/smoke-feed-nuget.sh scripts/smoke-feed-raw.sh scripts/smoke-feed-maven.sh scripts/smoke-feed-go.sh scripts/smoke-feed-npm.sh scripts/smoke-feed-ecosystems.sh scripts/smoke-feed-oci.sh
+      - name: Check independent live-mirror protocol gates
+        run: |
+          python3 -m unittest discover -s tests -p test_live_smoke_independence.py -v
+          python3 -m unittest discover -s tests -p test_live_nuget_diagnostics.py -v
       - name: Exercise real hosted NuGet and npm clients
         run: bash scripts/smoke-hosted.sh
       - name: Record allowlisted client and runner versions
-        env:
-          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: python3 scripts/client_environment.py --sha "$SOURCE_SHA" --output "$RUNNER_TEMP/client-environment.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: client-environment-${{ github.event.pull_request.head.sha || github.sha }}-${{ github.run_attempt }}
+          name: client-environment-${{ env.SOURCE_SHA }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/client-environment.json
           if-no-files-found: error
           retention-days: 7
@@ -133,6 +145,8 @@ jobs:
         run: bash scripts/smoke-raw.sh
       - name: Exercise isolated private Raw hosted feeds with real HTTP client
         run: bash scripts/smoke-feed-raw.sh
+      - name: Verify private build handoff with disposable feeds
+        run: python3 -m unittest discover -s tests -p test_build_handoff.py -v
       - name: Exercise isolated private Maven feeds with native Maven 3
         run: bash scripts/smoke-feed-maven.sh
       - name: Exercise isolated private Go feeds with native Go CLI
@@ -157,6 +171,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ env.SOURCE_SHA }}
+      - name: Verify checked-out source revision
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         with:
           dotnet-version: 10.0.x
@@ -177,7 +195,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+          ref: ${{ env.SOURCE_SHA }}
+      - name: Verify checked-out source revision
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           package-manager-cache: false
@@ -197,12 +219,34 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ env.SOURCE_SHA }}
+      - name: Verify checked-out source revision
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
       - name: Validate prebuilt-image Compose deployment
         run: docker compose -f compose.ghcr.yaml config --quiet
+      - name: Check that container base images are pinned by digest
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          for name in ('Dockerfile', 'workers/skillspector/Dockerfile'):
+              stages = set()
+              for line in Path(name).read_text(encoding='utf-8').splitlines():
+                  words = line.split()
+                  if not words or words[0].upper() != 'FROM':
+                      continue
+                  base = next(word for word in words[1:] if not word.startswith('--'))
+                  if base not in stages and not re.fullmatch(r'[^@\s]+@sha256:[0-9a-f]{64}', base):
+                      raise SystemExit(f'Unpinned container base image in {name}')
+                  if len(words) >= 4 and words[-2].upper() == 'AS':
+                      stages.add(words[-1])
+          PY
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         with:
           dotnet-version: 10.0.x
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           package-manager-cache: false
@@ -210,6 +254,10 @@ jobs:
         run: |
           docker build -t packory:ci .
           docker build --target database-worker -t packory:db-worker-ci .
+      - name: Verify actual .NET runtime security patch in both images
+        run: |
+          python3 -m unittest discover -s tests -p test_container_runtime_security.py -v
+          python3 scripts/check_container_runtime.py packory:ci packory:db-worker-ci
       - name: Exercise disposable HTTPS native clients and isolated container recovery
         run: |
           bash -n scripts/smoke_single_node_compose.sh scripts/smoke_single_node_native.sh scripts/smoke_single_node_tls.sh
@@ -217,12 +265,10 @@ jobs:
       - name: Exercise real isolated database worker IPC and process limits
         run: bash scripts/smoke-db-worker.sh
       - name: Record container recovery client and runner versions
-        env:
-          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: python3 scripts/client_environment.py --sha "$SOURCE_SHA" --output "$RUNNER_TEMP/container-client-environment.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: container-client-environment-${{ github.event.pull_request.head.sha || github.sha }}-${{ github.run_attempt }}
+          name: container-client-environment-${{ env.SOURCE_SHA }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/container-client-environment.json
           if-no-files-found: error
           retention-days: 7
@@ -243,10 +289,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ env.SOURCE_SHA }}
+      - name: Verify checked-out source revision
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
       - name: Require exact-commit provider and interoperability workflows
         env:
           GH_TOKEN: ${{ github.token }}
-          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           SOURCE_EVENT: ${{ github.event_name == 'pull_request' && 'pull_request' || 'push' }}
         run: >-
           python3 scripts/qualification_gate.py --sha "$SOURCE_SHA"
@@ -254,7 +303,7 @@ jobs:
           --output "$RUNNER_TEMP/ci-qualification.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ci-qualification-${{ github.event.pull_request.head.sha || github.sha }}-${{ github.run_attempt }}
+          name: ci-qualification-${{ env.SOURCE_SHA }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ci-qualification.json
           if-no-files-found: error
           retention-days: 7
