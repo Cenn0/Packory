@@ -67,11 +67,11 @@ public sealed class RawFeedCatalogTests
         Assert.Equal(HttpStatusCode.Unauthorized, await FeedEcosystemHost.Status(client, HttpMethod.Get, root + "?cursor=" + first, a.Token));
     }
 
-    [Fact]
+    [PostgresFeedFact]
     public void PostgreSqlPagesUseSameByteOrderAndLiteralPrefix()
     {
         var connection = Environment.GetEnvironmentVariable("PACKORY_TEST_POSTGRES");
-        if (string.IsNullOrWhiteSpace(connection)) return;
+        Assert.False(string.IsNullOrWhiteSpace(connection));
         var db = new PostgresDatabase(new Settings { MetadataProvider = "postgresql", PostgresConnectionString = connection });
         db.Initialize();
         var feed = "raw-page-" + Guid.NewGuid().ToString("N")[..12];

@@ -118,9 +118,13 @@ public static class NuGetEndpoints
             if (Access.RequireNativeNuget(ctx, settings) is { } denied) return denied;
             if (!Names.Nuget(id) || string.IsNullOrEmpty(suffix)) return Results.BadRequest();
             if (settings.DeniesNuget(id)) return Results.StatusCode(403);
-            var resource = await NugetRegistration.GetResource(id.ToLowerInvariant(), Uri.UnescapeDataString(suffix),
-                settings, db, blobs, clients.CreateClient("upstream"), ctx.RequestAborted);
-            return resource is null ? Results.NotFound() : Results.Json(resource);
+            try
+            {
+                var resource = await NugetRegistration.GetResource(id.ToLowerInvariant(), Uri.UnescapeDataString(suffix),
+                    settings, db, blobs, clients.CreateClient("upstream"), ctx.RequestAborted);
+                return resource is null ? Results.NotFound() : Results.Json(resource);
+            }
+            catch (NugetRegistrationUnavailableException) { return Results.StatusCode(503); }
         });
 
         app.MapGet("/nuget/v3/search", (string? q, int? skip, int? take, Settings settings, IPackageDatabase db, HttpContext ctx) =>

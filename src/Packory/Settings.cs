@@ -72,6 +72,7 @@ public sealed class Settings
     public string? OidcClientSecret { get; set; }
     // Optional custom OAuth scope requested by the browser client for role claims.
     public string? OidcWebScope { get; set; }
+    public bool OidcPostLogoutRedirectEnabled { get; set; } = true;
     // Opt in only after the browser/native-publish contract has been qualified.
     public bool BrowserNativePublishEnabled { get; set; }
     // Only this reverse-proxy IP may supply X-Forwarded-Proto for browser SSO.

@@ -1,4 +1,6 @@
 using System.Text.Json.Nodes;
+using YamlDotNet.Core;
+using YamlDotNet.Core.Events;
 using YamlDotNet.RepresentationModel;
 
 namespace Packory;
@@ -15,12 +17,47 @@ public static class SkillFrontmatter
         var end = normalized.IndexOf("\n---\n", 4, StringComparison.Ordinal);
         if (end < 0 || end > 256 * 1024)
             throw new InvalidDataException("Invalid frontmatter.");
+        var frontmatter = normalized[4..end];
+        ValidateEvents(new Parser(new StringReader(frontmatter)));
         var yaml = new YamlStream();
-        yaml.Load(new StringReader(normalized[4..end]));
+        yaml.Load(new StringReader(frontmatter));
         if (yaml.Documents.Count != 1 || yaml.Documents[0].RootNode is not YamlMappingNode mapping)
             throw new InvalidDataException("Invalid YAML mapping.");
         var remainingNodes = 4096;
         return (JsonObject)ToNode(mapping, 0, ref remainingNodes)!;
+    }
+
+    private static void ValidateEvents(IParser parser)
+    {
+        // Check the event stream before the representation model builds or hashes nodes.
+        // Null denotes a sequence frame; true denotes a mapping awaiting its next key.
+        var containers = new Stack<bool?>();
+        var remainingNodes = 4096;
+        while (parser.MoveNext())
+        {
+            if (parser.Current is AnchorAlias)
+                throw new InvalidDataException("YAML aliases are unsupported.");
+            if (parser.Current is MappingEnd or SequenceEnd)
+            {
+                containers.Pop();
+                continue;
+            }
+            if (parser.Current is not NodeEvent node) continue;
+            if (!node.Anchor.IsEmpty)
+                throw new InvalidDataException("YAML anchors are unsupported.");
+            var mappingKey = containers.TryPeek(out var frame) && frame == true;
+            if (mappingKey && node is not Scalar)
+                throw new InvalidDataException("YAML mapping keys must be scalar.");
+            if (containers.Count > 12 || (!mappingKey && --remainingNodes < 0))
+                throw new InvalidDataException("Frontmatter exceeds structural limits.");
+            if (frame.HasValue)
+            {
+                containers.Pop();
+                containers.Push(!frame.Value);
+            }
+            if (node is MappingStart) containers.Push(true);
+            if (node is SequenceStart) containers.Push(null);
+        }
     }
 
     private static JsonNode? ToNode(YamlNode node, int depth, ref int remainingNodes)
