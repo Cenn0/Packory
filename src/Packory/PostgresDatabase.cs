@@ -79,6 +79,7 @@ public sealed class PostgresDatabase(Settings settings) : IPackageDatabase
                     AND to_regclass('feed_npm_tags') IS NOT NULL
                     AND to_regclass('feed_cargo_yanks') IS NOT NULL
                     AND to_regclass('feed_npm_deprecations') IS NOT NULL
+                    AND to_regclass('npm_digests') IS NOT NULL
                 """, null, ("current", SchemaVersionGuard.Current));
             return cmd.ExecuteScalar() is true;
         }
@@ -514,11 +515,20 @@ public sealed class PostgresDatabase(Settings settings) : IPackageDatabase
         tx.Commit();
     }
 
-    public IReadOnlyList<string> Versions(string kind, string name)
+    public IReadOnlyList<string> HostedNugetVersions(string name) =>
+        Versions("nuget", name, "hosted");
+
+    public IReadOnlyList<string> Versions(string kind, string name) =>
+        Versions(kind, name, null);
+
+    private IReadOnlyList<string> Versions(string kind, string name, string? origin)
     {
         using var db = Open();
-        using var cmd = Command(db, "SELECT version FROM packages WHERE kind=@kind AND name=@name ORDER BY version",
-            null, ("kind", kind), ("name", name));
+        using var cmd = Command(db, """
+            SELECT version FROM packages
+            WHERE kind=@kind AND name=@name AND (CAST(@origin AS text) IS NULL OR origin=@origin)
+            ORDER BY version
+            """, null, ("kind", kind), ("name", name), ("origin", (object?)origin ?? DBNull.Value));
         using var reader = cmd.ExecuteReader();
         var versions = new List<string>();
         while (reader.Read()) versions.Add(reader.GetString(0));
@@ -1077,7 +1087,7 @@ public sealed class PostgresDatabase(Settings settings) : IPackageDatabase
         PackageOrigin(kind, name, version) is not null;
 
     public bool PutNpmVersion(string name, string version, string json, string description,
-        IReadOnlyDictionary<string, string> tags, string actor)
+        IReadOnlyDictionary<string, string> tags, string actor, string sha512, long size)
     {
         using var db = Open();
         using var tx = db.BeginTransaction();
@@ -1089,11 +1099,11 @@ public sealed class PostgresDatabase(Settings settings) : IPackageDatabase
         using (var package = Command(db, """
             INSERT INTO packages(kind,name,version,description,origin,updated_at)
             VALUES('npm',@name,@version,@description,'hosted',@updated)
-            ON CONFLICT(kind,name,version) DO UPDATE SET
-                description=excluded.description,origin='hosted',updated_at=excluded.updated_at
+            ON CONFLICT(kind,name,version) DO NOTHING
             """, tx, ("name", name), ("version", version),
             ("description", description), ("updated", DateTimeOffset.UtcNow.ToString("O"))))
-            package.ExecuteNonQuery();
+            if (package.ExecuteNonQuery() != 1) return false;
+        if (!NpmDigestLedger.Insert(db, tx, name, version, new(sha512, size, "hosted"))) return false;
         foreach (var (tag, taggedVersion) in tags)
         {
             using var command = Command(db, """
@@ -1105,6 +1115,24 @@ public sealed class PostgresDatabase(Settings settings) : IPackageDatabase
         Audit(db, tx, "publish", "npm", name, version, actor);
         tx.Commit();
         return true;
+    }
+
+    public NpmDigest? GetNpmDigest(string name, string version)
+    {
+        using var db = Open();
+        return NpmDigestLedger.Get(db, name, version);
+    }
+
+    public IReadOnlyDictionary<string, NpmDigest> NpmDigests(string name)
+    {
+        using var db = Open();
+        return NpmDigestLedger.ForName(db, name);
+    }
+
+    public bool UpsertNpmMirror(string name, string version, string description, string sha512, long size)
+    {
+        using var db = Open();
+        return NpmDigestLedger.UpsertMirror(db, name, version, description, sha512, size);
     }
 
     public string? NpmVersion(string name, string version)

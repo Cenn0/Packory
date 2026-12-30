@@ -56,6 +56,7 @@ public sealed class SkillScanCoordinator(
         foreach (var entry in pending)
         {
             ct.ThrowIfCancellationRequested();
+            if (!writerLease.IsHeld()) return;
             afterName = entry.Name;
             afterVersion = entry.Version;
             if (entry.State == "PUBLISHING")
@@ -82,6 +83,7 @@ public sealed class SkillScanCoordinator(
                 {
                     var text = ScanExchange.ReadText(answer, 1024 * 1024);
                     var (state, risk, recommendation, report) = SkillScanResult.Parse(text, entry.Sha256);
+                    if (!writerLease.IsHeld()) return;
                     if (store.SaveResult(entry.Name, entry.Version, entry.Sha256,
                         state, risk, recommendation, report))
                     {
@@ -93,6 +95,7 @@ public sealed class SkillScanCoordinator(
                     UnauthorizedAccessException or DecoderFallbackException)
                 {
                     logger.LogWarning("Rejected malformed skill scan report; revision remains blocked.");
+                    if (!writerLease.IsHeld()) return;
                     if (store.SaveResult(entry.Name, entry.Version, entry.Sha256,
                         "SCAN_FAILED", null, null, null))
                     {
@@ -104,26 +107,31 @@ public sealed class SkillScanCoordinator(
             }
             var manifestPath = Path.Combine(Incoming, id + ".json");
             if (File.Exists(manifestPath)) continue;
-            var source = blobs.Existing(entry.StagingKey);
+            var source = await blobs.ExistingAsync(entry.StagingKey, ct);
             if (source is null)
             {
+                if (!writerLease.IsHeld()) return;
                 store.SaveResult(entry.Name, entry.Version, entry.Sha256, "SCAN_FAILED", null, null, null);
                 continue;
             }
             var zipPath = Path.Combine(Incoming, id + ".zip");
             if (!File.Exists(zipPath))
             {
+                if (!writerLease.IsHeld()) return;
                 File.Copy(source, zipPath);
                 if (!string.Equals(HashFile(zipPath), entry.Sha256, StringComparison.Ordinal))
                 {
                     File.Delete(zipPath);
+                    if (!writerLease.IsHeld()) return;
                     store.SaveResult(entry.Name, entry.Version, entry.Sha256, "SCAN_FAILED", null, null, null);
                     continue;
                 }
             }
             var payload = JsonSerializer.Serialize(new { id, sha256 = entry.Sha256 });
             var tmp = manifestPath + ".tmp";
+            if (!writerLease.IsHeld()) return;
             await File.WriteAllTextAsync(tmp, payload, ct);
+            if (!writerLease.IsHeld()) return;
             File.Move(tmp, manifestPath, overwrite: true);
         }
     }
@@ -146,6 +154,7 @@ public sealed class SkillScanCoordinator(
         try
         {
             if (ai is not null && !ai.CanApprove(name, version, digest)) return false;
+            RequireLease();
             if (!store.TryTransition(name, version, digest, "NEEDS_REVIEW", "PUBLISHING", actor, reason)) return false;
             var rev = store.Get(name, version)!;
             await FinishApprovalAsync(rev, ct);
@@ -156,17 +165,19 @@ public sealed class SkillScanCoordinator(
 
     private async Task FinishApprovalAsync(SkillSecurityStore.Revision rev, CancellationToken ct)
     {
-        if (!writerLease.IsHeld()) throw new InvalidOperationException("Writer lease unavailable.");
+        RequireLease();
         if (rev.State != "PUBLISHING") return;
-        var source = blobs.Existing(rev.StagingKey);
+        var source = await blobs.ExistingAsync(rev.StagingKey, ct);
         if (source is null || HashFile(source) != rev.Sha256)
             throw new InvalidDataException("Staged skill differs from approved digest.");
         var key = SkillEndpoints.SkillKey(rev.Name, rev.Version);
-        var published = blobs.Existing(key);
+        var published = await blobs.ExistingAsync(key, ct);
         if (published is null)
         {
+            RequireLease();
             database.BeginPublication(key, "skill", rev.Name, rev.Version);
             await using var input = File.OpenRead(source);
+            RequireLease();
             if (!await blobs.PutAsync(key, input, settings.MaxArtifactBytes, ct))
                 throw new IOException("Concurrent artifact publish detected.");
         }
@@ -175,13 +186,21 @@ public sealed class SkillScanCoordinator(
 
         if (!database.Skills(rev.Name).Any(x => x.Version == rev.Version))
         {
+            RequireLease();
             if (!database.AddSkill(rev.Name, rev.Version, rev.Description, "security-approval") &&
                 !database.Skills(rev.Name).Any(x => x.Version == rev.Version))
                 throw new IOException("Security-approved skill catalog commit failed.");
         }
+        RequireLease();
         database.CompletePublication(key);
+        RequireLease();
         store.TryTransition(rev.Name, rev.Version, rev.Sha256, "PUBLISHING",
             "APPROVED", "system", "Verified immutable artifact and catalog visibility");
+    }
+
+    private void RequireLease()
+    {
+        if (!writerLease.IsHeld()) throw new IOException("Writer lease unavailable.");
     }
 
     public static string HashFile(string file)

@@ -1,6 +1,7 @@
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace Packory;
@@ -37,52 +38,28 @@ public static class NpmEndpoints
                 using var gate = await locks.AcquireAsync("npm", name, version, ctx.RequestAborted);
                 var key = NpmKey(name, version);
                 var origin = db.PackageOrigin("npm", name, version);
-                if (blobs.Existing(key) is { } local)
+                var recorded = db.GetNpmDigest(name, version);
+                if (origin is not (null or "hosted" or "mirror") ||
+                    recorded is not null && recorded.Origin != origin)
+                    return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+                if (await blobs.ExistingAsync(key, ctx.RequestAborted) is { } local)
                 {
                     if (origin is null)
                         throw new InvalidDataException("Unindexed npm blob requires recovery");
-                    // Existing tarballs must not be served based on a checksum
-                    // computed from the possibly corrupted file itself.
-                    if (!await NpmTarballIntegrity.VerifyAsync(local, origin, name, version,
-                            db, blobs, settings, ctx.RequestAborted))
+                    var verified = recorded is not null
+                        ? await NpmTarballIntegrity.VerifyRecordedAsync(local, origin, recorded, ctx.RequestAborted)
+                        : await NpmTarballIntegrity.VerifyAsync(local, origin, name, version,
+                            db, blobs, settings, ctx.RequestAborted);
+                    if (!verified)
                         return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
                     return Results.File(local, "application/octet-stream", enableRangeProcessing: true);
                 }
                 if (origin == "hosted") throw new InvalidDataException("Hosted npm blob is missing");
+                if (origin == "mirror" && recorded is null)
+                    return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
                 if (settings.IsReservedNpm(name)) return Results.NotFound();
-                var raw = await FetchMetadata(name, settings, blobs, clients.CreateClient("upstream"), ctx.RequestAborted);
-                if (raw is null) return Results.NotFound();
-                var json = JsonNode.Parse(raw) as JsonObject;
-                if (json?["versions"]?[version] is not JsonObject packageManifest ||
-                    packageManifest["name"]?.ToString() != name ||
-                    packageManifest["version"]?.ToString() != version ||
-                    packageManifest["dist"] is not JsonObject dist ||
-                    dist["tarball"]?.GetValue<string>() is not { } tarball)
-                    return Results.NotFound();
-                var expected = NpmTarballIntegrity.ParseExpected(
-                    Encoding.UTF8.GetString(raw), name, version, packument: true);
-                if (expected is null) return Results.StatusCode(502);
-                if (!Uri.TryCreate(tarball, UriKind.Absolute, out var uri) || uri.Scheme != "https" ||
-                    uri.Host != new Uri(settings.NpmUpstreamUrl).Host || uri.Port != 443 ||
-                    !string.IsNullOrEmpty(uri.UserInfo) || !string.IsNullOrEmpty(uri.Fragment))
-                    return Results.StatusCode(502);
-                var client = clients.CreateClient("upstream");
-                using var deadline = UpstreamDeadline.Start(client, ctx.RequestAborted);
-                using var response = await client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
-                if (response.StatusCode == HttpStatusCode.NotFound) return Results.NotFound();
-                response.EnsureSuccessStatusCode();
-                if (response.Content.Headers.ContentLength is { } contentLength && contentLength > settings.MaxArtifactBytes)
-                    throw new PayloadTooLargeException();
-                await using var body = await response.Content.ReadAsStreamAsync(deadline.Token);
-                var bytes = await BlobStore.ReadBoundedAsync(body, settings.MaxArtifactBytes, deadline.Token);
-                var actual = expected.Algorithm == "sha512" ? SHA512.HashData(bytes) : SHA1.HashData(bytes);
-                if (!CryptographicOperations.FixedTimeEquals(actual, expected.Bytes))
-                    return Results.StatusCode(502);
-                if (!await blobs.PutAsync(key, new MemoryStream(bytes, writable: false), settings.MaxArtifactBytes, ctx.RequestAborted))
-                    throw new InvalidDataException("npm cache blob was concurrently replaced");
-                var description = json["versions"]?[version]?["description"]?.ToString() ?? json["description"]?.ToString() ?? "";
-                db.UpsertPackage("npm", name, version, description[..Math.Min(description.Length, 2000)], "mirror");
-                return Results.File(blobs.Existing(key)!, "application/octet-stream", enableRangeProcessing: true);
+                return await CacheMirrorAsync(name, version, key, recorded, settings, db, blobs,
+                    clients.CreateClient("upstream"), ctx.RequestAborted);
             }
             // npm can request the full packument or one version's metadata.
             string nameOnly = path;
@@ -111,27 +88,46 @@ public static class NpmEndpoints
             if (settings.DeniesNpm(name)) return Results.StatusCode(403);
             if (Access.RequireNamespace(ctx, settings, "npm", name) is { } forbidden) return forbidden;
             var data = await BlobStore.ReadBoundedAsync(ctx.Request.Body, settings.MaxArtifactBytes * 2, ctx.RequestAborted);
-            JsonObject? publish;
-            try { publish = JsonNode.Parse(data) as JsonObject; }
-            catch (System.Text.Json.JsonException) { return Results.BadRequest(new { error = "Invalid JSON" }); }
-            if (publish is null || publish["name"]?.ToString() != name || publish["versions"] is not JsonObject versions ||
+            JsonObject publish;
+            try
+            {
+                using var document = JsonDocument.Parse(data, new JsonDocumentOptions { MaxDepth = 64 });
+                if (!NpmPublishArchive.UniqueProperties(document.RootElement) ||
+                    JsonNode.Parse(data) is not JsonObject root)
+                    return Results.BadRequest(new { error = "Invalid or ambiguous npm publish document" });
+                publish = root;
+            }
+            catch (JsonException) { return Results.BadRequest(new { error = "Invalid JSON" }); }
+            if (publish["name"]?.ToString() != name || publish["versions"] is not JsonObject versions ||
                 versions.Count != 1 || publish["_attachments"] is not JsonObject attachments || attachments.Count != 1)
                 return Results.BadRequest(new { error = "Expected one version, one attachment, and matching package name" });
             var (version, value) = versions.First();
-            if (!Names.Version(version) || value is not JsonObject manifest ||
+            if (!NpmPublishArchive.ValidVersion(version) || value is not JsonObject manifest ||
                 manifest["name"]?.ToString() != name || manifest["version"]?.ToString() != version)
                 return Results.BadRequest(new { error = "Invalid package manifest" });
             using var gate = await locks.AcquireAsync("npm", name, version, ctx.RequestAborted);
-            if (db.HasPackage("npm", name, version) || blobs.Existing(NpmKey(name, version)) is not null)
+            var key = NpmKey(name, version);
+            if (db.HasPackage("npm", name, version) || db.GetNpmDigest(name, version) is not null ||
+                await blobs.ContainsAsync(key, ctx.RequestAborted))
                 return Results.Conflict(new { error = "Version already exists" });
             var attachment = attachments.First().Value as JsonObject;
-            if (attachment?["data"]?.GetValue<string>() is not { } encoded) return Results.BadRequest();
+            if (attachment?["data"] is not JsonValue dataValue ||
+                !dataValue.TryGetValue<string>(out var encoded)) return Results.BadRequest();
+            if (encoded.Length > (settings.MaxArtifactBytes + 2) / 3 * 4)
+                return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
             byte[] tarball;
             try { tarball = Convert.FromBase64String(encoded); }
             catch (FormatException) { return Results.BadRequest(new { error = "Invalid base64 attachment" }); }
-            if (tarball.Length < 2 || tarball[0] != 0x1f || tarball[1] != 0x8b)
-                return Results.BadRequest(new { error = "Expected gzipped npm tarball" });
-            if (tarball.Length > settings.MaxArtifactBytes) return Results.StatusCode(413);
+            if (tarball.LongLength > settings.MaxArtifactBytes)
+                return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
+            if (attachment.ContainsKey("length") &&
+                (attachment["length"] is not JsonValue length || !length.TryGetValue<long>(out var declaredLength) ||
+                 declaredLength != tarball.LongLength))
+                return Results.BadRequest(new { error = "npm attachment length mismatch" });
+            try { await NpmPublishArchive.ReadManifestAsync(tarball, name, version, settings.MaxMetadataBytes, ctx.RequestAborted); }
+            catch (PayloadTooLargeException) { return Results.StatusCode(StatusCodes.Status413PayloadTooLarge); }
+            catch (Exception error) when (error is InvalidDataException or IOException or JsonException or ArgumentException)
+            { return Results.BadRequest(new { error = "Invalid npm archive or package identity" }); }
             var tags = new Dictionary<string, string>(StringComparer.Ordinal);
             if (publish["dist-tags"] is JsonObject distTags)
                 foreach (var tag in distTags)
@@ -140,18 +136,20 @@ public static class NpmEndpoints
                         return Results.BadRequest(new { error = "Invalid dist tag" });
                     if (tag.Value?.ToString() == version) tags[tag.Key] = version;
                 }
+            var sha512 = Convert.ToBase64String(SHA512.HashData(tarball));
             manifest["dist"] = new JsonObject
             {
                 ["tarball"] = TarballUrl(settings, name, version),
                 ["shasum"] = Convert.ToHexStringLower(SHA1.HashData(tarball)),
-                ["integrity"] = "sha512-" + Convert.ToBase64String(SHA512.HashData(tarball))
+                ["integrity"] = "sha512-" + sha512
             };
             var description = manifest["description"]?.ToString() ?? "";
-            var key = NpmKey(name, version);
             db.BeginPublication(key, "npm", name, version);
-            if (!await blobs.PutAsync(key, new MemoryStream(tarball, writable: false), settings.MaxArtifactBytes, ctx.RequestAborted))
+            using var content = new MemoryStream(tarball, writable: false);
+            if (!await blobs.PutAsync(key, content, settings.MaxArtifactBytes, ctx.RequestAborted))
                 return Results.Conflict();
-            if (!db.PutNpmVersion(name, version, manifest.ToJsonString(), description[..Math.Min(description.Length, 2000)], tags, Access.Actor(ctx)))
+            if (!db.PutNpmVersion(name, version, manifest.ToJsonString(), description[..Math.Min(description.Length, 2000)],
+                    tags, Access.Actor(ctx), sha512, tarball.LongLength))
                 return Results.Conflict();
             db.CompletePublication(key);
             return Results.Json(new { ok = true, id = name, version }, statusCode: StatusCodes.Status201Created);
@@ -160,14 +158,67 @@ public static class NpmEndpoints
 
     public static string NpmKey(string name, string version) => $"npm/{Names.HashName(name)}/{version}.tgz";
 
+    internal static string MetadataKey(string name) => $"npm-metadata/{Names.HashName(name)}.json";
+
     public static string TarballUrl(Settings settings, string name, string version) =>
         settings.Base + "/npm/" + Names.EscapedNpm(name) + "/-/" + version + ".tgz";
 
-    public static async Task<byte[]?> FetchMetadata(string name, Settings settings, BlobStore blobs, HttpClient http, CancellationToken ct)
+    private static async Task<IResult> CacheMirrorAsync(string name, string version, string key,
+        NpmDigest? recorded, Settings settings, IPackageDatabase db, BlobStore blobs, HttpClient http, CancellationToken ct)
+    {
+        var raw = await FetchMetadata(name, settings, blobs, http, ct);
+        if (raw is null) return Results.NotFound();
+        var json = JsonNode.Parse(raw) as JsonObject;
+        if (json?["versions"] is not JsonObject versions || versions[version] is not JsonObject manifest ||
+            manifest["name"]?.ToString() != name || manifest["version"]?.ToString() != version ||
+            manifest["dist"] is not JsonObject dist || dist["tarball"] is not JsonValue tarballValue ||
+            !tarballValue.TryGetValue<string>(out var tarball))
+            return Results.NotFound();
+        var expected = NpmTarballIntegrity.ParseExpected(Encoding.UTF8.GetString(raw), name, version, packument: true);
+        if (expected is null) return Results.StatusCode(StatusCodes.Status502BadGateway);
+        if (!Uri.TryCreate(tarball, UriKind.Absolute, out var uri) || uri.Scheme != "https" ||
+            uri.Host != new Uri(settings.NpmUpstreamUrl).Host || uri.Port != 443 ||
+            !string.IsNullOrEmpty(uri.UserInfo) || !string.IsNullOrEmpty(uri.Fragment))
+            return Results.StatusCode(StatusCodes.Status502BadGateway);
+
+        using var deadline = UpstreamDeadline.Start(http, ct);
+        using var response = await http.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+        if (response.StatusCode == HttpStatusCode.NotFound) return Results.NotFound();
+        response.EnsureSuccessStatusCode();
+        if (response.Content.Headers.ContentLength > settings.MaxArtifactBytes)
+            throw new PayloadTooLargeException();
+        await using var body = await response.Content.ReadAsStreamAsync(deadline.Token);
+        var bytes = await BlobStore.ReadBoundedAsync(body, settings.MaxArtifactBytes, deadline.Token);
+        var digest = SHA512.HashData(bytes);
+        var sha512 = Convert.ToBase64String(digest);
+        if (bytes.Length == 0 || !Matches(expected, bytes, digest) ||
+            recorded is not null && (recorded.Sha512 != sha512 || recorded.Size != bytes.LongLength))
+            return Results.StatusCode(StatusCodes.Status502BadGateway);
+
+        if (db.FindQuarantine(key) is { Completed: false })
+            return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+        db.BeginPublication(key, "npm-mirror", name, version);
+        using var package = new MemoryStream(bytes, writable: false);
+        if (!await blobs.PutAsync(key, package, settings.MaxArtifactBytes, ct))
+            throw new InvalidDataException("npm cache blob was concurrently replaced");
+        var description = manifest["description"]?.ToString() ?? json?["description"]?.ToString() ?? "";
+        if (!db.UpsertNpmMirror(name, version, description[..Math.Min(description.Length, 2000)], sha512, bytes.LongLength))
+            throw new InvalidDataException("npm cache bytes conflict with recorded package identity");
+        var local = await blobs.ExistingAsync(key, ct) ?? throw new InvalidDataException("npm cache blob is missing");
+        db.CompletePublication(key);
+        return Results.File(local, "application/octet-stream", enableRangeProcessing: true);
+    }
+
+    private static bool Matches(NpmTarballIntegrity.ExpectedDigest expected, byte[] tarball, byte[] sha512) =>
+        CryptographicOperations.FixedTimeEquals(expected.Bytes,
+            expected.Algorithm == "sha512" ? sha512 : SHA1.HashData(tarball));
+
+    public static async Task<byte[]?> FetchMetadata(string name, Settings settings, BlobStore blobs, HttpClient http,
+        CancellationToken ct)
     {
         if (settings.IsReservedNpm(name)) return null;
-        var key = $"npm-metadata/{Names.HashName(name)}.json";
-        var cached = blobs.Existing(key);
+        var key = MetadataKey(name);
+        var cached = await blobs.ExistingAsync(key, ct);
         var url = settings.NpmUpstreamUrl.TrimEnd('/') + "/" + Names.EscapedNpm(name);
         using var deadline = UpstreamDeadline.Start(http, ct);
         try
@@ -202,12 +253,26 @@ public static class NpmEndpoints
         if (doc["dist-tags"] is not JsonObject tags) doc["dist-tags"] = tags = new JsonObject();
         foreach (var (version, json) in hosted.Versions) versions[version] = JsonNode.Parse(json);
         foreach (var (tag, version) in hosted.Tags) tags[tag] = version;
+        var recorded = db.NpmDigests(name);
         // Rewrite all download URLs to Packory; clients must never bypass the artifact cache.
         foreach (var (version, node) in versions)
         {
             if (!Names.Version(version) || node is not JsonObject manifest) continue;
             if (manifest["dist"] is not JsonObject dist) manifest["dist"] = dist = new JsonObject();
             dist["tarball"] = TarballUrl(settings, name, version);
+            if (!recorded.TryGetValue(version, out var digest)) continue;
+            var origin = hosted.Versions.ContainsKey(version) ? "hosted" : "mirror";
+            if (digest.Origin != origin || digest.Size <= 0 || NpmTarballIntegrity.DecodeSha512(digest.Sha512) is null)
+                throw new InvalidDataException("Invalid recorded npm package identity");
+            var integrity = "sha512-" + digest.Sha512;
+            if (dist["integrity"] is not JsonValue claim || !claim.TryGetValue<string>(out var upstream) ||
+                upstream != integrity)
+            {
+                dist.Remove("shasum");
+                dist.Remove("signatures");
+                dist.Remove("attestations");
+                dist["integrity"] = integrity;
+            }
         }
         return doc;
     }

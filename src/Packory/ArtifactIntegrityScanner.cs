@@ -233,6 +233,10 @@ public sealed class ArtifactIntegrityScanner(
         }
         if (entry.Kind == "npm")
         {
+            if (database.GetNpmDigest(entry.Name, entry.Version) is { } digest)
+                return digest.Origin == entry.Origin && digest.Size > 0 && NugetDigest.Valid(digest.Sha512)
+                    ? new Expected("sha512", Convert.FromBase64String(digest.Sha512), digest.Size)
+                    : null;
             string? metadata = null;
             if (entry.Origin == "hosted")
                 metadata = database.NpmVersion(entry.Name, entry.Version);

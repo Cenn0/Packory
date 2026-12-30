@@ -61,6 +61,11 @@ Private feed tests additionally exercise independently authorized same-name revi
 - Search (indexed packages): `GET /nuget/v3/search?q={text}&skip=0&take=20`
 - Hosted publish: `PUT /nuget/v3/push` with multipart/form-data and `X-NuGet-ApiKey`
 
+Global registration discovers exact hosted package IDs and sorts versions
+semantically before paging. A hosted registration page or leaf returns 503
+if a referenced package is missing, corrupt, or lacks a recorded SHA-512.
+An upstream entry for the same version cannot replace the hosted entry.
+
 Global and private NuGet package parsing uses a bounded ZIP profile: at most
 10,000 entries, a central directory no larger than 4 MiB, and exactly one root
 `.nuspec` whose actual decompressed bytes are at most 1 MiB. Multi-disk and
@@ -86,6 +91,17 @@ Run `dotnet restore --configfile NuGet.Config` after adding a dependency. Networ
 **Important:** the experimental does not expose a fully featured NuGet server API: symbols, vulnerability resources, unlisting, repository signatures, and advanced NuGet protocol behaviors are not included. NuGet client compatibility is tested incrementally and should be treated as **basic** until the live smoke workflow succeeds.
 
 ## npm
+
+Global hosted publishes validate the tarball layout and its package identity.
+New hosted and mirrored tarballs are bound to a SHA-512 and byte length in
+the metadata database. A mirror refetch must match that binding even when
+upstream metadata changes. Older cached entries without a binding still
+require their existing integrity evidence. If the bytes of such a mirror
+entry are missing, download returns 503. Restore the original bytes and
+metadata from a verified backup.
+
+Global Raw writes at `PUT /raw/{name}/{version}` require a positive
+`Content-Length`. An unknown length returns 411 and a zero length returns 400.
 
 - Packument: `GET /npm/{package}` (including scoped package names)
 - Version metadata: `GET /npm/{package}/{version}`

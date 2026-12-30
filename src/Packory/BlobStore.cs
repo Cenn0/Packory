@@ -121,12 +121,18 @@ public class BlobStore
     {
         var pieces = key.Split('/');
         if (pieces.Length == 0 || pieces.Any(x => x.Length is 0 or > 255 ||
-            x is "." or ".." || x.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.'))))
+            x is "." or ".." || x.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' or '+'))))
             throw new ArgumentException("Invalid blob key", nameof(key));
         return Path.Combine(_root, Path.Combine(pieces));
     }
 
     public virtual bool Contains(string key) => Existing(key) is not null;
+
+    public virtual Task<bool> ContainsAsync(string key, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        return Task.FromResult(Contains(key));
+    }
 
     protected void DeleteCached(string key)
     {
@@ -138,6 +144,12 @@ public class BlobStore
     {
         var path = PathFor(key);
         return File.Exists(path) ? path : null;
+    }
+
+    public virtual Task<string?> ExistingAsync(string key, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        return Task.FromResult(Existing(key));
     }
 
     public virtual Task<bool> PutAsync(string key, Stream input, long maxBytes, CancellationToken ct) =>

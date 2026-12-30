@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       channel:
-        description: 'Candidate = private draft; public requires independent signed acceptance'
+        description: 'Candidate stages private artifacts. Public promotes an independently approved candidate.'
         required: true
         default: candidate
         type: choice
@@ -19,92 +19,34 @@ on:
 permissions:
   contents: read
 
+env:
+  RELEASE_TAG: ${{ inputs.version }}
+  IMAGE_REPOSITORY: ghcr.io/cenn0/packory
+
 concurrency:
   group: packory-release
   cancel-in-progress: false
 
 jobs:
-  package:
-    if: github.repository == 'Cenn0/Packory'
+  candidate:
+    if: github.repository == 'Cenn0/Packory' && github.ref == 'refs/heads/main' && inputs.channel == 'candidate'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    # Configure required reviewers here for public promotion. This alone is NOT
-    # the sign-off: the signed eight-gate evidence below is mandatory as well.
-    # Draft candidates have no access to public-promotion approval secrets.
-    environment: ${{ inputs.channel == 'public' && 'release-approval' || 'release-candidate' }}
+    environment: release-candidate
     permissions:
       contents: write
-      packages: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      RELEASE_TAG: ${{ inputs.version }}
-      RELEASE_CHANNEL: ${{ inputs.channel }}
-      ACCEPTED_SHA: ${{ vars.PACKORY_PUBLIC_RELEASE_SHA }}
-      ACCEPTANCE_REF: ${{ vars.PACKORY_RELEASE_ACCEPTANCE_REF }}
-      REVIEWER_KEY_ID: ${{ vars.PACKORY_RELEASE_REVIEWER_KEY_ID }}
-      EVIDENCE_B64: ${{ secrets.PACKORY_RELEASE_EVIDENCE_ZIP_B64 }}
-      TRUST_KEY_B64: ${{ secrets.PACKORY_RELEASE_REVIEWER_KEY_B64 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Validate source identity, semver and intended release channel
+      - name: Validate source identity and candidate version
         shell: bash
         run: |
           set -euo pipefail
-          test "$GITHUB_REF" = refs/heads/main
-          git fetch --no-tags origin main
-          test "$GITHUB_SHA" = "$(git rev-parse FETCH_HEAD)"
-          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.(0|[1-9][0-9]*))?$ ]] || {
-            echo 'Use a valid vMAJOR.MINOR.PATCH[-alpha/beta/rc.N] tag.' >&2; exit 1;
-          }
-          [[ "$RELEASE_CHANNEL" == candidate || "$RELEASE_CHANNEL" == public ]]
-          tag="$RELEASE_TAG"
-          [[ "$RELEASE_CHANNEL" != candidate ]] || tag="candidate-$RELEASE_TAG"
-          if git ls-remote --tags --exit-code origin "refs/tags/$tag" >/dev/null 2>&1; then
-            echo 'Refusing to recreate an existing tag.' >&2; exit 1
-          fi
-          if gh release view "$tag" >/dev/null 2>&1; then
-            echo 'Release already exists.' >&2; exit 1
-          fi
-      - name: Require independent signed acceptance before any public distribution
-        if: inputs.channel == 'public'
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -n "$ACCEPTED_SHA"
-          test "$ACCEPTED_SHA" = "$GITHUB_SHA"
-          test -n "$ACCEPTANCE_REF"
-          test -n "$REVIEWER_KEY_ID"
-          test -n "$EVIDENCE_B64"
-          test -n "$TRUST_KEY_B64"
-          python3 - <<'PY'
-          import base64, io, os, pathlib, re, stat, zipfile
-          root = pathlib.Path(os.environ['RUNNER_TEMP']) / 'packory-private-evidence'
-          root.mkdir(mode=0o700)
-          compressed = base64.b64decode(os.environ['EVIDENCE_B64'], validate=True)
-          if len(compressed) > 6 * 1024 * 1024: raise SystemExit('Oversized evidence archive')
-          with zipfile.ZipFile(io.BytesIO(compressed)) as archive:
-              names = set()
-              for member in archive.infolist():
-                  name = member.filename
-                  if (member.is_dir() or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,99}', name)
-                      or '..' in name or name in names or member.file_size > 2 * 1024 * 1024
-                      or stat.S_ISLNK(member.external_attr >> 16)):
-                      raise SystemExit('Unsafe evidence ZIP entry')
-                  names.add(name)
-                  (root / name).write_bytes(archive.read(member))
-          if not {'release-manifest.json', 'release-manifest.sig'} <= names:
-              raise SystemExit('Evidence manifest and signature are mandatory')
-          (root / 'reviewer-public-key.pem').write_bytes(
-              base64.b64decode(os.environ['TRUST_KEY_B64'], validate=True))
-          PY
-          python3 scripts/verify_release_evidence.py \
-            --evidence-dir "$RUNNER_TEMP/packory-private-evidence" \
-            --public-key "$RUNNER_TEMP/packory-private-evidence/reviewer-public-key.pem" \
-            --key-id "$REVIEWER_KEY_ID" --expected-sha "$GITHUB_SHA"
-          echo 'Signed private acceptance validated; evidence is not attached to public releases.' >> "$GITHUB_STEP_SUMMARY"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git ls-remote origin refs/heads/main)" = "$GITHUB_SHA"$'\t'refs/heads/main
+          [[ ${#RELEASE_TAG} -le 100 && "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.(0|[1-9][0-9]*))?$ ]]
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         with:
           dotnet-version: 10.0.x
@@ -123,61 +65,345 @@ jobs:
           bash scripts/smoke-ecosystems.sh
           bash scripts/smoke-oci-docker.sh
           docker compose config --quiet
-      - name: Compile distribution and image from the exact verified commit
+      - name: Install OCI transport tooling from the runner distribution
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends skopeo
+      - name: Build and verify the candidate distribution and OCI archive
         shell: bash
         run: |
           set -euo pipefail
           version="${RELEASE_TAG#v}"
-          mkdir -p release-assets "$RUNNER_TEMP/packory-publish"
+          assets="$RUNNER_TEMP/packory-candidate-assets"
+          publish="$RUNNER_TEMP/packory-publish"
+          mkdir "$assets" "$publish"
           dotnet publish src/Packory/Packory.csproj -c Release -r linux-x64 \
-            --self-contained false -p:Version="$version" -o "$RUNNER_TEMP/packory-publish"
-          cp LICENSE "$RUNNER_TEMP/packory-publish/LICENSE"
-          printf '%s\n' "$GITHUB_SHA" > "$RUNNER_TEMP/packory-publish/RELEASE-SHA.txt"
+            --self-contained false -p:Version="$version" -o "$publish"
+          cp LICENSE "$publish/LICENSE"
+          printf '%s\n' "$GITHUB_SHA" > "$publish/RELEASE-SHA.txt"
           archive="packory-$version-linux-x64.tar.gz"
-          tar -czf "release-assets/$archive" -C "$RUNNER_TEMP/packory-publish" .
-          tar -tzf "release-assets/$archive" >/dev/null
-          (cd release-assets && sha256sum "$archive" > SHA256SUMS.txt)
-          docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+          tar -czf "$assets/$archive" -C "$publish" .
+          tar -tzf "$assets/$archive" >/dev/null
+          # One runnable OCI manifest for the selected platform. The supply-chain
+          # approval covers separately maintained SBOM and provenance evidence.
+          builder="packory-release-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker buildx create --name "$builder" --driver docker-container \
+            --driver-opt image=docker.io/moby/buildkit@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+          trap 'docker buildx rm "$builder"' EXIT
+          docker buildx build --builder "$builder" --platform linux/amd64 --provenance=false --sbom=false \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-            --tag packory:release .
-          docker run --rm --entrypoint dotnet packory:release --list-runtimes
-          (cd release-assets && sha256sum -c SHA256SUMS.txt)
-      - name: Publish versioned image only after public acceptance
-        if: inputs.channel == 'public'
+            --output "type=oci,oci-mediatypes=true,name=$IMAGE_REPOSITORY:$version,dest=$assets/packory.oci.tar" .
+          (cd "$assets" && sha256sum "$archive" packory.oci.tar > SHA256SUMS.txt)
+      - name: Smoke-test the exact candidate distribution and image
         shell: bash
         run: |
           set -euo pipefail
-          version="${RELEASE_TAG#v}"
-          image="ghcr.io/${GITHUB_REPOSITORY,,}:$version"
-          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker tag packory:release "$image"
-          docker push "$image"
-          echo "Published image $image after evidence and build verification." >> "$GITHUB_STEP_SUMMARY"
-      - name: Publish candidate draft or accepted public GitHub release
+          assets="$RUNNER_TEMP/packory-candidate-assets"
+          unpacked="$RUNNER_TEMP/packory-candidate-unpacked"
+          mkdir "$unpacked"
+          (cd "$assets" && sha256sum --strict -c SHA256SUMS.txt)
+          tar -xzf "$assets/packory-${RELEASE_TAG#v}-linux-x64.tar.gz" -C "$unpacked"
+          test "$(cat "$unpacked/RELEASE-SHA.txt")" = "$GITHUB_SHA"
+          pid= container=
+          cleanup() {
+            if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+            if [[ -n "$container" ]]; then docker rm -f "$container" >/dev/null 2>&1 || true; fi
+          }
+          trap cleanup EXIT
+          check_health() {
+            local base="$1"
+            for attempt in {1..30}; do
+              if curl --noproxy '*' --proto '=http' --max-time 2 -fsS "$base/health/live" >/dev/null 2>&1 &&
+                 curl --noproxy '*' --proto '=http' --max-time 2 -fsS "$base/health/ready" >/dev/null 2>&1; then
+                return 0
+              fi
+              sleep 1
+            done
+            echo 'Candidate startup or health check failed.' >&2
+            return 1
+          }
+          (
+            cd "$unpacked"
+            PACKORY_DATA_DIRECTORY="$RUNNER_TEMP/packory-archive-smoke-data" \
+              PACKORY_PUBLIC_BASE_URL=http://127.0.0.1:18088 ASPNETCORE_URLS=http://127.0.0.1:18088 \
+              exec dotnet Packory.dll
+          ) > "$RUNNER_TEMP/packory-archive-smoke.log" 2>&1 &
+          pid=$!
+          check_health http://127.0.0.1:18088
+          kill -0 "$pid"
+          skopeo copy --format v2s2 "oci-archive:$assets/packory.oci.tar" docker-daemon:packory:release-candidate
+          container="$(docker run -d -p 127.0.0.1::8080 packory:release-candidate)"
+          loopback="$(docker port "$container" 8080/tcp)"
+          [[ "$loopback" =~ ^127\.0\.0\.1:[0-9]+$ ]]
+          check_health "http://$loopback"
+          test "$(docker inspect --format '{{.State.Running}}' "$container")" = true
+      - name: Stage and verify the private candidate draft
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           version="${RELEASE_TAG#v}"
-          if [[ "$RELEASE_CHANNEL" == candidate ]]; then
-            gh release create "candidate-$RELEASE_TAG" release-assets/* \
-              --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-              --draft --prerelease --latest=false \
-              --title "Packory $version candidate (NOT production-approved)" \
-              --notes 'Engineering build candidate only. No production approval, publicly distributed container or operational certification. External PG/S3, restore, security, load and supply-chain release gates remain separately required.'
-          else
-            flags=()
-            if [[ "$version" == *-* ]]; then flags+=(--prerelease --latest=false); fi
-            gh release create "$RELEASE_TAG" release-assets/* \
-              --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" "${flags[@]}" \
-              --title "Packory $version" --generate-notes \
-              --notes "Approved acceptance record: $ACCEPTANCE_REF. See docs/release-gates.md for deployment-specific limitations. Framework-dependent .NET 10 Linux x64 archive and versioned GHCR image."
+          archive="packory-$version-linux-x64.tar.gz"
+          assets="$RUNNER_TEMP/packory-candidate-assets"
+          readback="$RUNNER_TEMP/packory-candidate-readback"
+          tag="candidate-$RELEASE_TAG"
+          test "$(git ls-remote origin refs/heads/main)" = "$GITHUB_SHA"$'\t'refs/heads/main
+          remote_tag="$(git ls-remote --tags origin "refs/tags/$tag")"
+          test -z "$remote_tag"
+          gh release create "$tag" "$assets/$archive" "$assets/packory.oci.tar" "$assets/SHA256SUMS.txt" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --prerelease --latest=false \
+            --title "Packory $version release candidate" \
+            --notes 'Private engineering candidate. Public distribution requires independent acceptance of these exact bytes.'
+          draft_id="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json databaseId --jq '.databaseId')"
+          [[ "$draft_id" =~ ^[1-9][0-9]*$ ]]
+          mkdir "$readback"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$readback" \
+            --pattern "$archive" --pattern packory.oci.tar --pattern SHA256SUMS.txt
+          cmp "$assets/SHA256SUMS.txt" "$readback/SHA256SUMS.txt"
+          (cd "$readback" && sha256sum --strict -c SHA256SUMS.txt)
+          digest="$(skopeo inspect --raw "oci-archive:$readback/packory.oci.tar" | sha256sum | cut -d ' ' -f1)"
+          printf 'Candidate draft ID: %s\nOCI manifest: sha256:%s\n' "$draft_id" "$digest" >> "$GITHUB_STEP_SUMMARY"
+
+  public:
+    if: github.repository == 'Cenn0/Packory' && github.ref == 'refs/heads/main' && inputs.channel == 'public'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # Reviewers verify the protected release tag rules and release immutability
+    # before authorizing this job. Independent signed v2 evidence is mandatory.
+    environment: release-approval
+    permissions:
+      contents: write
+      packages: write
+    env:
+      ACCEPTED_SHA: ${{ vars.PACKORY_PUBLIC_RELEASE_SHA }}
+      CANDIDATE_ID: ${{ vars.PACKORY_RELEASE_CANDIDATE_ID }}
+      REVIEWER_KEY_ID: ${{ vars.PACKORY_RELEASE_REVIEWER_KEY_ID }}
+      RELEASE_WRITER_POLICY: ${{ vars.PACKORY_RELEASE_WRITER_POLICY }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Validate approval inputs and current source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git ls-remote origin refs/heads/main)" = "$GITHUB_SHA"$'\t'refs/heads/main
+          test "$ACCEPTED_SHA" = "$GITHUB_SHA"
+          test -n "$REVIEWER_KEY_ID"
+          test "$RELEASE_WRITER_POLICY" = exclusive
+          [[ "$CANDIDATE_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ ${#RELEASE_TAG} -le 100 && "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.(0|[1-9][0-9]*))?$ ]]
+          ref="refs/tags/$RELEASE_TAG"
+          refs="$(git ls-remote --tags origin "$ref" "$ref^{}")"
+          if [[ -n "$refs" ]]; then
+            awk -v ref="$ref" -v wanted="$GITHUB_SHA" \
+              '$2 == ref { direct = $1 } $2 == ref "^{}" { peeled = $1 }
+               END { exit !(direct != "" && (peeled != "" ? peeled : direct) == wanted) }' <<< "$refs"
           fi
-      - name: Verify the created release archive
+      - name: Install OCI transport tooling from the runner distribution
         shell: bash
         run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends skopeo
+      - name: Download candidate assets by draft and asset ID
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
           set -euo pipefail
-          tag="$RELEASE_TAG"
-          [[ "$RELEASE_CHANNEL" != candidate ]] || tag="candidate-$RELEASE_TAG"
-          mkdir -p "$RUNNER_TEMP/packory-verify-release"
-          gh release download "$tag" -D "$RUNNER_TEMP/packory-verify-release" --pattern '*.tar.gz' --pattern 'SHA256SUMS.txt'
-          (cd "$RUNNER_TEMP/packory-verify-release" && sha256sum -c SHA256SUMS.txt)
+          assets="$RUNNER_TEMP/packory-approved-candidate"
+          archive="packory-${RELEASE_TAG#v}-linux-x64.tar.gz"
+          mkdir "$assets"
+          draft="$(gh api "repos/$GITHUB_REPOSITORY/releases/$CANDIDATE_ID")"
+          jq -e --arg id "$CANDIDATE_ID" --arg tag "candidate-$RELEASE_TAG" --arg sha "$GITHUB_SHA" \
+            '.draft == true and (.id | tostring) == $id and .tag_name == $tag and .target_commitish == $sha' <<< "$draft" >/dev/null
+          for name in "$archive" packory.oci.tar; do
+            asset_id="$(jq -er --arg name "$name" \
+              '[.assets[] | select(.name == $name and .state == "uploaded" and .size > 0 and .size < 2147483648)] |
+                if length == 1 then .[0].id else error("Missing or ambiguous candidate asset") end' <<< "$draft")"
+            [[ "$asset_id" =~ ^[1-9][0-9]*$ ]]
+            gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" > "$assets/$name"
+          done
+      - name: Verify the independent approval against the downloaded candidate bytes
+        id: approval
+        shell: bash
+        env:
+          EVIDENCE_B64: ${{ secrets.PACKORY_RELEASE_EVIDENCE_ZIP_B64 }}
+          TRUST_KEY_B64: ${{ secrets.PACKORY_RELEASE_REVIEWER_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64, io, os, pathlib, re, stat, zipfile
+
+          root = pathlib.Path(os.environ['RUNNER_TEMP']) / 'packory-private-evidence'
+          root.mkdir(mode=0o700)
+          compressed = base64.b64decode(os.environ['EVIDENCE_B64'], validate=True)
+          if not 0 < len(compressed) <= 6 * 1024 * 1024:
+              raise SystemExit('Missing or oversized evidence archive')
+          with zipfile.ZipFile(io.BytesIO(compressed)) as archive:
+              names = set()
+              members = archive.infolist()
+              if len(members) != 10:
+                  raise SystemExit('Evidence manifest, signature and eight reports are required')
+              for member in members:
+                  name = member.filename
+                  if (member.is_dir() or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,104}', name)
+                      or '..' in name or name in names or name == 'reviewer-public-key.pem'
+                      or member.file_size > 2 * 1024 * 1024 or stat.S_ISLNK(member.external_attr >> 16)):
+                      raise SystemExit('Unsafe evidence ZIP entry')
+                  names.add(name)
+                  (root / name).write_bytes(archive.read(member))
+          if not {'release-manifest.json', 'release-manifest.sig'} <= names:
+              raise SystemExit('Evidence manifest and signature are mandatory')
+          (root / 'reviewer-public-key.pem').write_bytes(
+              base64.b64decode(os.environ['TRUST_KEY_B64'], validate=True))
+          PY
+          evidence="$RUNNER_TEMP/packory-private-evidence"
+          python3 scripts/verify_release_evidence.py --evidence-dir "$evidence" \
+            --public-key "$evidence/reviewer-public-key.pem" --key-id "$REVIEWER_KEY_ID" \
+            --expected-sha "$GITHUB_SHA" --candidate-dir "$RUNNER_TEMP/packory-approved-candidate" \
+            --release-tag "$RELEASE_TAG" --candidate-release-id "$CANDIDATE_ID" \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Stage and verify the approved public release assets in a draft
+        id: stage
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DISTRIBUTION_SHA256: ${{ steps.approval.outputs.distribution_sha256 }}
+          OCI_MANIFEST_DIGEST: ${{ steps.approval.outputs.oci_manifest_digest }}
+        run: |
+          set -euo pipefail
+          candidate="$RUNNER_TEMP/packory-approved-candidate"
+          readback="$RUNNER_TEMP/packory-public-readback"
+          archive="packory-${RELEASE_TAG#v}-linux-x64.tar.gz"
+          [[ "$DISTRIBUTION_SHA256" =~ ^[0-9a-f]{64}$ && "$OCI_MANIFEST_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$DISTRIBUTION_SHA256" "$archive" > "$candidate/SHA256SUMS.txt"
+          (cd "$candidate" && sha256sum --strict -c SHA256SUMS.txt)
+          test "$(git ls-remote origin refs/heads/main)" = "$GITHUB_SHA"$'\t'refs/heads/main
+          notes="Approved OCI image: $IMAGE_REPOSITORY@$OCI_MANIFEST_DIGEST. See docs/release-gates.md for deployment constraints."
+          flags=()
+          if [[ "$RELEASE_TAG" == *-* ]]; then flags+=(--prerelease --latest=false); fi
+          view=(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json databaseId --jq '.databaseId')
+          if ! draft_id="$("${view[@]}" 2> "$RUNNER_TEMP/packory-release-lookup.log")"; then
+            grep -Fxq 'release not found' "$RUNNER_TEMP/packory-release-lookup.log"
+            gh release create "$RELEASE_TAG" "$candidate/$archive" "$candidate/SHA256SUMS.txt" \
+              --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft "${flags[@]}" \
+              --title "Packory ${RELEASE_TAG#v}" --notes "$notes"
+            draft_id="$("${view[@]}")"
+          fi
+          [[ "$draft_id" =~ ^[1-9][0-9]*$ ]]
+          mkdir "$readback"
+          draft="$(gh api "repos/$GITHUB_REPOSITORY/releases/$draft_id")"
+          ref="refs/tags/$RELEASE_TAG"
+          refs="$(git ls-remote --tags origin "$ref" "$ref^{}")"
+          if [[ -z "$refs" ]]; then
+            jq -e --arg sha "$GITHUB_SHA" '.draft == true and .target_commitish == $sha' <<< "$draft" >/dev/null
+          else
+            awk -v ref="$ref" -v wanted="$GITHUB_SHA" \
+              '$2 == ref { direct = $1 } $2 == ref "^{}" { peeled = $1 }
+               END { exit !(direct != "" && (peeled != "" ? peeled : direct) == wanted) }' <<< "$refs"
+          fi
+          snapshot="$(jq -ec --arg id "$draft_id" --arg tag "$RELEASE_TAG" \
+            --arg archive "$archive" --arg notes "$notes" \
+            'select((.draft == true or (.draft == false and .immutable == true)) and
+                    (.id | tostring) == $id and .tag_name == $tag
+                    and .body == $notes and (.prerelease == ($tag | contains("-"))) and
+                    ([.assets[].name] | sort) == (["SHA256SUMS.txt", $archive] | sort) and
+                    all(.assets[]; .state == "uploaded")) |
+             [.assets[] | {id, name, size, state}] | sort_by(.id)' <<< "$draft")"
+          for name in "$archive" SHA256SUMS.txt; do
+            asset_id="$(jq -er --arg name "$name" '.assets[] | select(.name == $name) | .id' <<< "$draft")"
+            [[ "$asset_id" =~ ^[1-9][0-9]*$ ]]
+            gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" > "$readback/$name"
+          done
+          cmp "$candidate/SHA256SUMS.txt" "$readback/SHA256SUMS.txt"
+          (cd "$readback" && sha256sum --strict -c SHA256SUMS.txt)
+          printf 'draft_id=%s\nasset_snapshot=%s\n' "$draft_id" "$snapshot" >> "$GITHUB_OUTPUT"
+      - name: Promote the approved OCI archive and verify registry readback
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OCI_ARCHIVE_SHA256: ${{ steps.approval.outputs.oci_archive_sha256 }}
+          OCI_MANIFEST_DIGEST: ${{ steps.approval.outputs.oci_manifest_digest }}
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/packory-approved-candidate/packory.oci.tar"
+          auth="$RUNNER_TEMP/packory-skopeo-auth.json"
+          trap 'rm -f -- "$auth"' EXIT
+          reference="$IMAGE_REPOSITORY:${RELEASE_TAG#v}"
+          [[ "$OCI_ARCHIVE_SHA256" =~ ^[0-9a-f]{64}$ && "$OCI_MANIFEST_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$OCI_ARCHIVE_SHA256" "$archive" | sha256sum --strict -c -
+          test "sha256:$(skopeo inspect --raw "oci-archive:$archive" | sha256sum | cut -d ' ' -f1)" = "$OCI_MANIFEST_DIGEST"
+          test "$(git ls-remote origin refs/heads/main)" = "$GITHUB_SHA"$'\t'refs/heads/main
+          printf '%s\n' "$GH_TOKEN" | skopeo login --authfile "$auth" --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          manifest="$RUNNER_TEMP/packory-registry-manifest.json"
+          failure="$RUNNER_TEMP/packory-registry-lookup.log"
+          if skopeo inspect --authfile "$auth" --raw "docker://$reference" > "$manifest" 2> "$failure"; then
+            test "sha256:$(sha256sum "$manifest" | cut -d ' ' -f1)" = "$OCI_MANIFEST_DIGEST"
+          else
+            grep -Eiq 'manifest unknown|name unknown|status code 404' "$failure"
+            if grep -Eiq 'unauthorized|forbidden|denied|status code (401|403)' "$failure"; then exit 1; fi
+            skopeo copy --preserve-digests --authfile "$auth" "oci-archive:$archive" "docker://$reference"
+          fi
+          for target in "$reference" "$IMAGE_REPOSITORY@$OCI_MANIFEST_DIGEST"; do
+            skopeo inspect --authfile "$auth" --raw "docker://$target" > "$manifest"
+            test "sha256:$(sha256sum "$manifest" | cut -d ' ' -f1)" = "$OCI_MANIFEST_DIGEST"
+          done
+          printf 'Verified registry manifest: `%s@%s`\n' "$IMAGE_REPOSITORY" "$OCI_MANIFEST_DIGEST" >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish the verified GitHub release draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLIC_DRAFT_ID: ${{ steps.stage.outputs.draft_id }}
+          VERIFIED_ASSETS: ${{ steps.stage.outputs.asset_snapshot }}
+          OCI_MANIFEST_DIGEST: ${{ steps.approval.outputs.oci_manifest_digest }}
+        run: |
+          set -euo pipefail
+          [[ "$PUBLIC_DRAFT_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$OCI_MANIFEST_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          test -n "$VERIFIED_ASSETS"
+          endpoint="repos/$GITHUB_REPOSITORY/releases/$PUBLIC_DRAFT_ID"
+          notes="Approved OCI image: $IMAGE_REPOSITORY@$OCI_MANIFEST_DIGEST. See docs/release-gates.md for deployment constraints."
+          jq_filter='select((.id | tostring) == $id and .tag_name == $tag and .draft == $draft
+                     and ($draft == true or .immutable == true)
+                     and .body == $notes and (.prerelease == ($tag | contains("-")))) |
+                     [.assets[] | {id, name, size, state}] | sort_by(.id)'
+          ref="refs/tags/$RELEASE_TAG"
+          verify_release() {
+            gh api "$endpoint" | jq -ec --arg id "$PUBLIC_DRAFT_ID" --arg tag "$RELEASE_TAG" \
+              --arg notes "$notes" --argjson draft "$1" "$jq_filter"
+          }
+          verify_tag() {
+            local refs
+            refs="$(git ls-remote --tags origin "$ref" "$ref^{}")" || return
+            awk -v ref="$ref" -v wanted="$GITHUB_SHA" \
+              '$2 == ref { direct = $1 } $2 == ref "^{}" { peeled = $1 }
+               END { exit !(direct != "" && (peeled != "" ? peeled : direct) == wanted) }' <<< "$refs"
+          }
+          if [[ "$(verify_release false)" == "$VERIFIED_ASSETS" ]]; then
+            verify_tag
+            exit 0
+          fi
+          test "$(verify_release true)" = "$VERIFIED_ASSETS"
+          test "$(git ls-remote origin refs/heads/main)" = "$GITHUB_SHA"$'\t'refs/heads/main
+          if ! verify_tag; then
+            remote_tag="$(git ls-remote --tags origin "$ref")"
+            test -z "$remote_tag"
+            # Never update an existing tag. A concurrent correct creation or
+            # interrupted response is accepted only after exact ref readback.
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=$ref" -f "sha=$GITHUB_SHA" >/dev/null || true
+            verify_tag
+          fi
+          test "$(verify_release true)" = "$VERIFIED_ASSETS"
+          verify_tag
+          test "$(git ls-remote origin refs/heads/main)" = "$GITHUB_SHA"$'\t'refs/heads/main
+          flags=()
+          if [[ "$RELEASE_TAG" == *-* ]]; then flags+=(-f make_latest=false); fi
+          gh api --method PATCH "$endpoint" -F draft=false "${flags[@]}" >/dev/null || true
+          test "$(verify_release false)" = "$VERIFIED_ASSETS"
+          verify_tag

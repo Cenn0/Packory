@@ -1,6 +1,4 @@
 using System.Text.Json.Nodes;
-using System.Xml;
-using System.Xml.Linq;
 
 namespace Packory;
 
@@ -109,7 +107,7 @@ public static class FeedNugetDiscovery
                 var revision = db.GetFeedNugetRevision(feedId, id, version);
                 if (revision is null) return Results.StatusCode(503);
                 try { items.Add(await Leaf(cfg, feedId, revision, blobs, ctx.RequestAborted)); }
-                catch (Exception ex) when (ex is InvalidDataException or XmlException)
+                catch (NugetRegistrationUnavailableException)
                 { return Results.StatusCode(503); }
             }
             return Results.Json(new JsonObject
@@ -134,71 +132,14 @@ public static class FeedNugetDiscovery
             var revision = db.GetFeedNugetRevision(feedId, id, version);
             if (revision is null) return Results.NotFound();
             try { return Results.Json(await Leaf(cfg, feedId, revision, blobs, ctx.RequestAborted)); }
-            catch (Exception ex) when (ex is InvalidDataException or XmlException)
+            catch (NugetRegistrationUnavailableException)
             { return Results.StatusCode(503); }
         });
     }
 
-    private static async Task<JsonObject> Leaf(Settings cfg, string feedId,
-        FeedNugetRevision revision, BlobStore blobs, CancellationToken ct)
-    {
-        if (!NugetDigest.Valid(revision.Sha512) || revision.Size < 0)
-            throw new InvalidDataException("Invalid stored NuGet digest");
-        var key = FeedNugetEndpoints.BlobKey(feedId, revision.Name, revision.Version);
-        if (!await ArtifactDigests.MatchesRemoteAsync(blobs, key, "sha512",
-            Convert.FromBase64String(revision.Sha512), revision.Size, cfg.MaxArtifactBytes, ct))
-            throw new InvalidDataException("Private NuGet revision bytes do not match the ledger");
-        var path = blobs.Existing(key) ??
-            throw new InvalidDataException("Private NuGet package bytes unavailable");
-        if (!await NugetDigest.MatchesAsync(path,
-            new NugetDigest(revision.Sha512, revision.Size, "hosted"), ct))
-            throw new InvalidDataException("NuGet package cache integrity failure");
-        var nuspec = NuGetEndpoints.ReadNuspec(path);
-        if (!string.Equals(nuspec.Id, revision.Name, StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(nuspec.Version, revision.Version, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidDataException("NuGet metadata identity mismatch");
-        using var reader = XmlReader.Create(new MemoryStream(nuspec.Xml),
-            new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null });
-        var doc = XDocument.Load(reader);
-        var dependencies = doc.Descendants().FirstOrDefault(x => x.Name.LocalName == "dependencies");
-        var groups = new JsonArray();
-        if (dependencies is not null)
-        {
-            var frames = dependencies.Elements().Where(x => x.Name.LocalName == "group").ToList();
-            if (frames.Count == 0) frames.Add(dependencies);
-            foreach (var frame in frames)
-            {
-                var items = new JsonArray();
-                foreach (var child in frame.Elements().Where(x => x.Name.LocalName == "dependency"))
-                    items.Add(new JsonObject
-                    {
-                        ["id"] = (string?)child.Attribute("id") ?? "",
-                        ["range"] = (string?)child.Attribute("version") ?? ""
-                    });
-                groups.Add(new JsonObject
-                {
-                    ["targetFramework"] = (string?)frame.Attribute("targetFramework") ?? "",
-                    ["dependencies"] = items
-                });
-            }
-        }
-        var root = Root(cfg, feedId);
-        var id = revision.Name;
-        var version = revision.Version;
-        var payload = root + "flatcontainer/" + id + "/" + version +
-            "/" + id + "." + version + ".nupkg";
-        return new JsonObject
-        {
-            ["@id"] = root + "registration/" + id + "/" + version + ".json",
-            ["packageContent"] = payload,
-            ["catalogEntry"] = new JsonObject
-            {
-                ["id"] = id,
-                ["version"] = version,
-                ["description"] = revision.Description,
-                ["packageContent"] = payload,
-                ["dependencyGroups"] = groups
-            }
-        };
-    }
+    private static Task<JsonObject> Leaf(Settings cfg, string feedId,
+        FeedNugetRevision revision, BlobStore blobs, CancellationToken ct) =>
+        NugetRegistrationLeaf.Read(Root(cfg, feedId), revision.Name, revision.Version,
+            FeedNugetEndpoints.BlobKey(feedId, revision.Name, revision.Version),
+            new NugetDigest(revision.Sha512, revision.Size, "hosted"), cfg, blobs, ct, revision.Description);
 }

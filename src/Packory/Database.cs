@@ -54,7 +54,14 @@ public sealed class Database(Settings settings) : IPackageDatabase
     public bool IsHealthy()
     {
         using var connection = Open();
-        return true;
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT COUNT(*) FROM sqlite_schema WHERE type='table'
+            AND name IN ('packory_schema_version','npm_digests')
+            """;
+        if (Convert.ToInt32(command.ExecuteScalar()) != 2) return false;
+        command.CommandText = "SELECT version FROM packory_schema_version WHERE slot=1";
+        return Convert.ToInt32(command.ExecuteScalar()) == SchemaVersionGuard.Current;
     }
 
     public void Initialize()
@@ -549,13 +556,24 @@ public sealed class Database(Settings settings) : IPackageDatabase
         tx.Commit();
     }
 
-    public IReadOnlyList<string> Versions(string kind, string name)
+    public IReadOnlyList<string> HostedNugetVersions(string name) =>
+        Versions("nuget", name, "hosted");
+
+    public IReadOnlyList<string> Versions(string kind, string name) =>
+        Versions(kind, name, null);
+
+    private IReadOnlyList<string> Versions(string kind, string name, string? origin)
     {
         using var db = Open();
         using var command = db.CreateCommand();
-        command.CommandText = "SELECT version FROM packages WHERE kind=$kind AND name=$name ORDER BY version";
+        command.CommandText = """
+            SELECT version FROM packages
+            WHERE kind=$kind AND name=$name AND ($origin IS NULL OR origin=$origin)
+            ORDER BY version
+            """;
         command.Parameters.AddWithValue("$kind", kind);
         command.Parameters.AddWithValue("$name", name);
+        command.Parameters.AddWithValue("$origin", (object?)origin ?? DBNull.Value);
         using var reader = command.ExecuteReader();
         var result = new List<string>();
         while (reader.Read()) result.Add(reader.GetString(0));
@@ -1497,7 +1515,7 @@ public sealed class Database(Settings settings) : IPackageDatabase
     }
 
     public bool PutNpmVersion(string name, string version, string json, string description,
-        IReadOnlyDictionary<string, string> tags, string actor)
+        IReadOnlyDictionary<string, string> tags, string actor, string sha512, long size)
     {
         using var db = Open();
         using var tx = db.BeginTransaction();
@@ -1511,11 +1529,12 @@ public sealed class Database(Settings settings) : IPackageDatabase
         cmd.CommandText = """
             INSERT INTO packages(kind,name,version,description,origin,updated_at)
             VALUES('npm',$name,$version,$description,'hosted',$updated)
-            ON CONFLICT(kind,name,version) DO UPDATE SET description=excluded.description,origin='hosted',updated_at=excluded.updated_at
+            ON CONFLICT(kind,name,version) DO NOTHING
             """;
         cmd.Parameters.AddWithValue("$description", description);
         cmd.Parameters.AddWithValue("$updated", DateTimeOffset.UtcNow.ToString("O"));
-        cmd.ExecuteNonQuery();
+        if (cmd.ExecuteNonQuery() != 1 ||
+            !NpmDigestLedger.Insert(db, tx, name, version, new(sha512, size, "hosted"))) return false;
         cmd.CommandText = "INSERT INTO npm_tags(name,tag,version) VALUES($name,$tag,$version) ON CONFLICT(name,tag) DO UPDATE SET version=excluded.version";
         foreach (var (tag, value) in tags)
         {
@@ -1527,6 +1546,24 @@ public sealed class Database(Settings settings) : IPackageDatabase
         InsertAudit(db, tx, "publish", "npm", name, version, actor);
         tx.Commit();
         return true;
+    }
+
+    public NpmDigest? GetNpmDigest(string name, string version)
+    {
+        using var db = Open();
+        return NpmDigestLedger.Get(db, name, version);
+    }
+
+    public IReadOnlyDictionary<string, NpmDigest> NpmDigests(string name)
+    {
+        using var db = Open();
+        return NpmDigestLedger.ForName(db, name);
+    }
+
+    public bool UpsertNpmMirror(string name, string version, string description, string sha512, long size)
+    {
+        using var db = Open();
+        return NpmDigestLedger.UpsertMirror(db, name, version, description, sha512, size);
     }
 
     public string? NpmVersion(string name, string version)

@@ -1,6 +1,6 @@
 """Semantic Maven V11 restore checks, independent of outer backup-file hashes."""
 import base64
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 import hashlib
 import importlib.util
 import json
@@ -307,6 +307,31 @@ class MavenSnapshotTests(unittest.TestCase):
 
 
 class MavenOfflineTests(unittest.TestCase):
+    def test_v16_global_npm_digest_ledger_survives_offline_restore(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.populate(root / "source")
+            source = root / "source/packory.sqlite"
+            body = b"synthetic npm payload"
+            revision = ("snapshot-package", "1.0.0",
+                        base64.b64encode(hashlib.sha512(body).digest()).decode("ascii"),
+                        len(body), "mirror")
+            with closing(sqlite3.connect(source)) as connection, connection:
+                connection.execute("UPDATE packory_schema_version SET version=16")
+                connection.execute("CREATE TABLE feed_npm_tags(feed_id TEXT,name TEXT,tag TEXT,version TEXT,deleted INTEGER,updated_at TEXT)")
+                connection.execute("CREATE TABLE feed_cargo_yanks(feed_id TEXT,name TEXT,version TEXT,yanked INTEGER,updated_at TEXT)")
+                connection.execute("CREATE TABLE feed_npm_deprecations(feed_id TEXT,name TEXT,version TEXT,message TEXT,updated_at TEXT)")
+            with self.assertRaisesRegex(ValueError, "V16 global npm digest ledger missing"):
+                offline.create(root / "source", root / "invalid")
+            with closing(sqlite3.connect(source)) as connection, connection:
+                connection.execute("CREATE TABLE npm_digests(name TEXT,version TEXT,sha512 TEXT,size INTEGER,origin TEXT)")
+                connection.execute("INSERT INTO npm_digests VALUES(?,?,?,?,?)", revision)
+            offline.create(root / "source", root / "backup")
+            offline.restore(root / "backup", root / "restored")
+            with closing(sqlite3.connect(root / "restored/packory.sqlite")) as connection:
+                self.assertEqual(revision, connection.execute(
+                    "SELECT name,version,sha512,size,origin FROM npm_digests").fetchone())
+
     def test_v15_deprecation_messages_survive_offline_restore_and_cross_feed_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

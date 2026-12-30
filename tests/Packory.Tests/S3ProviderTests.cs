@@ -56,7 +56,7 @@ public sealed class S3ProviderTests
     public async Task S3ImmutableWritesAndMutableMetadataSurviveRestart()
     {
         var endpoint = Environment.GetEnvironmentVariable("PACKORY_TEST_S3");
-        if (string.IsNullOrWhiteSpace(endpoint)) return;
+        Assert.False(string.IsNullOrWhiteSpace(endpoint));
         const string bucket = "packory-ci-objectstore";
         var config = new AmazonS3Config
         {
@@ -132,7 +132,7 @@ public sealed class S3ProviderTests
     public async Task RemoteIntegrityAuditDetectsTamperingHiddenByHealthyLocalCache()
     {
         var endpoint = Environment.GetEnvironmentVariable("PACKORY_TEST_S3");
-        if (string.IsNullOrWhiteSpace(endpoint)) return;
+        Assert.False(string.IsNullOrWhiteSpace(endpoint));
         const string bucket = "packory-ci-objectstore";
         var prefix = "audit-" + Guid.NewGuid().ToString("N")[..12];
         var root = Path.Combine(Path.GetTempPath(), "packory-s3-audit-" + Guid.NewGuid().ToString("N"));
