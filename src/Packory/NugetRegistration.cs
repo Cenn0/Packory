@@ -253,10 +253,12 @@ public static class NugetRegistration
                 {
                     var registration = new Uri(settings.NugetRegistrationUrl);
                     var flat = new Uri(settings.NugetUpstreamUrl);
-                    if (url.Host == registration.Host && url.AbsolutePath.StartsWith(registration.AbsolutePath, StringComparison.Ordinal))
-                        obj[pair.Key] = settings.Base + "/nuget/v3/registration/" + url.AbsolutePath[registration.AbsolutePath.Length..] + url.Fragment;
-                    else if (url.Host == flat.Host && url.AbsolutePath.StartsWith(flat.AbsolutePath, StringComparison.Ordinal))
-                        obj[pair.Key] = settings.Base + "/nuget/v3/flatcontainer/" + url.AbsolutePath[flat.AbsolutePath.Length..];
+                    var registrationPath = registration.AbsolutePath.TrimEnd('/') + "/";
+                    var flatPath = flat.AbsolutePath.TrimEnd('/') + "/";
+                    if (url.Host == registration.Host && url.AbsolutePath.StartsWith(registrationPath, StringComparison.Ordinal))
+                        obj[pair.Key] = settings.Base + "/nuget/v3/registration/" + url.AbsolutePath[registrationPath.Length..] + url.Fragment;
+                    else if (url.Host == flat.Host && url.AbsolutePath.StartsWith(flatPath, StringComparison.Ordinal))
+                        obj[pair.Key] = settings.Base + "/nuget/v3/flatcontainer/" + url.AbsolutePath[flatPath.Length..];
                 }
                 else Rewrite(pair.Value, settings);
             }

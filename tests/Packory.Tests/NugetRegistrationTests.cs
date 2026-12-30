@@ -25,7 +25,8 @@ public sealed class NugetRegistrationTests
             Task.FromResult(respond(request));
     }
 
-    private sealed class Host(Func<HttpRequestMessage, HttpResponseMessage> respond, bool reserved = false)
+    private sealed class Host(Func<HttpRequestMessage, HttpResponseMessage> respond, bool reserved = false,
+        bool trailingUpstreamSlash = true)
         : WebApplicationFactory<Program>
     {
         private readonly string _root = Path.Combine(Path.GetTempPath(), "packory-nuget-reg-" + Guid.NewGuid().ToString("N"));
@@ -33,13 +34,19 @@ public sealed class NugetRegistrationTests
         protected override void ConfigureWebHost(IWebHostBuilder builder) => builder.ConfigureTestServices(services =>
         {
             services.RemoveAll<Settings>();
-            services.AddSingleton(new Settings
+            var settings = new Settings
             {
                 DataDirectory = _root,
                 PublicBaseUrl = "http://localhost:8080",
                 AnonymousRead = true,
                 ReservedNugetPrefixes = reserved ? [Id] : []
-            });
+            };
+            if (!trailingUpstreamSlash)
+            {
+                settings.NugetRegistrationUrl = settings.NugetRegistrationUrl.TrimEnd('/');
+                settings.NugetUpstreamUrl = settings.NugetUpstreamUrl.TrimEnd('/');
+            }
+            services.AddSingleton(settings);
             services.DisableBackgroundSkillScanning();
             services.AddHttpClient("upstream").ConfigurePrimaryHttpMessageHandler(() => new Handler(respond));
         });
@@ -94,8 +101,10 @@ public sealed class NugetRegistrationTests
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
     }
 
-    [Fact]
-    public async Task RejectedRemoteLeafDoesNotReplaceValidatedCache()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RejectedRemoteLeafDoesNotReplaceValidatedCache(bool trailingUpstreamSlash)
     {
         const string version = "2.0.0";
         const string upstream = "https://api.nuget.org/v3/registration5-gz-semver2/" + Id + "/";
@@ -110,7 +119,7 @@ public sealed class NugetRegistrationTests
                 ["catalogEntry"] = "https://api.nuget.org/v3/catalog0/data/" + Id + "." + version + ".json",
                 ["packageContent"] = contentRoot + returnedVersion + "/" + Id + "." + returnedVersion + ".nupkg"
             })
-        });
+        }, trailingUpstreamSlash: trailingUpstreamSlash);
         using var client = host.CreateClient();
         var route = Route + version + ".json";
         using var accepted = await client.GetAsync(route);
