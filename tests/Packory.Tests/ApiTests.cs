@@ -705,7 +705,7 @@ public sealed class ApiTests
     {
         using var host = new Host();
         using var client = host.CreateClient();
-        var tarball = new byte[] { 0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0 };
+        var tarball = NpmTarballIntegrityTests.CreateArchive("local-demo", "1.0.0");
         var publish = new JsonObject
         {
             ["name"] = "local-demo",
@@ -724,6 +724,92 @@ public sealed class ApiTests
         Assert.Equal(tarball, await (await client.SendAsync(WithToken(HttpMethod.Get,
             "/npm/local-demo/-/1.0.0.tgz"))).Content.ReadAsByteArrayAsync());
     }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Npm_MirrorRefetchCannotChangeArtifactIdentity(bool legacy)
+    {
+        const string name = "immutable-npm";
+        const string version = "1.0.0";
+        const string url = "/npm/immutable-npm/-/1.0.0.tgz";
+        var original = NpmTarballIntegrityTests.CreateArchive(name, version);
+        var current = original;
+        using var host = new Host(request => request.RequestUri!.AbsolutePath.EndsWith(".tgz", StringComparison.Ordinal)
+            ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(current) }
+            : Json(NpmUpstreamMetadata(name, version, current)));
+        using var client = host.CreateClient();
+        var db = host.Services.GetRequiredService<IPackageDatabase>();
+        var blobs = host.Services.GetRequiredService<BlobStore>();
+        var key = NpmEndpoints.NpmKey(name, version);
+        var sha512 = Convert.ToBase64String(SHA512.HashData(original));
+        var pin = new NpmDigest(sha512, original.LongLength, "mirror");
+        if (legacy)
+        {
+            db.UpsertPackage("npm", name, version, "", "mirror");
+            using var originalBlob = new MemoryStream(original);
+            using var originalMetadata = new MemoryStream(Encoding.UTF8.GetBytes(NpmUpstreamMetadata(name, version, original)));
+            Assert.True(await blobs.PutAsync(key, originalBlob, 4096, CancellationToken.None));
+            Assert.True(await blobs.PutAsync(NpmEndpoints.MetadataKey(name), originalMetadata, 4096, CancellationToken.None));
+        }
+
+        using (var first = await client.SendAsync(WithToken(HttpMethod.Get, url)))
+        {
+            Assert.Equal(HttpStatusCode.OK, first.StatusCode);
+            Assert.Equal(original, await first.Content.ReadAsByteArrayAsync());
+        }
+        Assert.Equal(legacy ? null : pin, db.GetNpmDigest(name, version));
+
+        current = NpmTarballIntegrityTests.CreateArchive(name, version, "Different package contents");
+        using var metadata = await client.SendAsync(WithToken(HttpMethod.Get, "/npm/immutable-npm/1.0.0"));
+        Assert.Equal(HttpStatusCode.OK, metadata.StatusCode);
+        if (!legacy)
+        {
+            using var doc = JsonDocument.Parse(await metadata.Content.ReadAsByteArrayAsync());
+            var dist = doc.RootElement.GetProperty("dist");
+            Assert.Equal("sha512-" + sha512, dist.GetProperty("integrity").GetString());
+            Assert.False(dist.TryGetProperty("shasum", out _));
+            using var cached = await client.SendAsync(WithToken(HttpMethod.Get, url));
+            Assert.Equal(HttpStatusCode.OK, cached.StatusCode);
+            Assert.Equal(original, await cached.Content.ReadAsByteArrayAsync());
+        }
+
+        File.Delete(blobs.Existing(key)!);
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            using var changed = await client.SendAsync(WithToken(HttpMethod.Get, url));
+            Assert.Equal(legacy ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.BadGateway, changed.StatusCode);
+        }
+        Assert.Null(blobs.Existing(key));
+        Assert.Equal(legacy ? null : pin, db.GetNpmDigest(name, version));
+
+        current = original;
+        using var restored = await client.SendAsync(WithToken(HttpMethod.Get, url));
+        Assert.Equal(legacy ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.OK, restored.StatusCode);
+        if (!legacy) Assert.Equal(original, await restored.Content.ReadAsByteArrayAsync());
+        Assert.Equal(legacy ? null : pin, db.GetNpmDigest(name, version));
+        Assert.Empty(db.PendingPublications());
+    }
+
+    private static string NpmUpstreamMetadata(string name, string version, byte[] tarball) =>
+        JsonSerializer.Serialize(new
+        {
+            name,
+            versions = new Dictionary<string, object>
+            {
+                [version] = new
+                {
+                    name,
+                    version,
+                    dist = new
+                    {
+                        tarball = $"https://registry.npmjs.org/{name}/-/{name}-{version}.tgz",
+                        integrity = "sha512-" + Convert.ToBase64String(SHA512.HashData(tarball)),
+                        shasum = Convert.ToHexStringLower(SHA1.HashData(tarball))
+                    }
+                }
+            }
+        });
 
     [Fact]
     public async Task Skills_RejectsZipTraversal_AndPublishesVersionedArchive()
@@ -1520,7 +1606,7 @@ public sealed class ApiTests
         Assert.Equal(HttpStatusCode.Created, (await client.SendAsync(WithToken(HttpMethod.Put,
             "/nuget/v3/push", nugetForm, WriteToken))).StatusCode);
 
-        var tarball = new byte[] { 0x1f, 0x8b, 8, 0, 0, 0, 0, 0 };
+        var tarball = NpmTarballIntegrityTests.CreateArchive("audit-example", "2.0.0");
         var publish = new JsonObject
         {
             ["name"] = "audit-example",
@@ -1633,6 +1719,36 @@ public sealed class ApiTests
         Assert.Equal(HttpStatusCode.Forbidden, (await client.SendAsync(WithToken(HttpMethod.Put,
             "/nuget/v3/push", form))).StatusCode);
         Assert.Equal(0, Volatile.Read(ref calledUpstream));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FilesystemWriterReadinessRecoversWhenBlobDirectoryReturns(bool replaceWithFile)
+    {
+        using var host = new Host();
+        using var client = host.CreateClient();
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/ready")).StatusCode);
+
+        var blobs = Path.Combine(host.DataDirectory, "blobs");
+        var displacedBlobs = Path.Combine(host.DataDirectory, "blobs-displaced");
+        Directory.Move(blobs, displacedBlobs);
+        try
+        {
+            if (replaceWithFile) await File.WriteAllTextAsync(blobs, "not a directory");
+
+            var ready = await client.GetAsync("/health/ready");
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, ready.StatusCode);
+            Assert.Contains("blob-filesystem-unavailable", await ready.Content.ReadAsStringAsync());
+            Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/live")).StatusCode);
+        }
+        finally
+        {
+            if (replaceWithFile) File.Delete(blobs);
+            Directory.Move(displacedBlobs, blobs);
+        }
+
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/ready")).StatusCode);
     }
 
     [Fact]

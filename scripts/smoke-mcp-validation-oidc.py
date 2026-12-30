@@ -4,6 +4,7 @@
 Uses only Python stdlib; tokens are injected via ephemeral environment variables
 and are never printed, stored in repository files or sent to arbitrary hosts.
 """
+import hashlib
 import json
 import os
 import urllib.error
@@ -97,3 +98,33 @@ assert "SYNTHETIC_PASS" in body and "rsa_pss_sha256_verified" in body, "Missing 
 unknown = call(validated, "get_validation_findings", {"alias": "unknown"}, 6)
 assert "unavailable" in json.dumps(unknown)
 print("Real Keycloak MCP scope isolation, signed synthetic export and missing-alias tests passed.")
+
+# Synthetic data in two isolated feeds with identical coordinates.
+from build_handoff import receipt_name
+
+def seed(path, data, method="POST"):
+    request = urllib.request.Request(BASE + path, data=data, method=method, headers={
+        "Authorization": "Bearer " + os.environ["PACKORY_TEST_BUILD_ADMIN"],
+        "Content-Type": "application/json" if method == "POST" else "application/octet-stream"})
+    with urllib.request.urlopen(request, timeout=15) as result:
+        assert result.status in (200, 201)
+
+query = dict(feedId="alpha-feed", project="demo", task="task-1", commit="a" * 40)
+name = receipt_name("demo", "task-1", query["commit"])
+payload = b"synthetic-receipt"
+pin = hashlib.sha256(payload).hexdigest()
+for feed in ("alpha-feed", "beta-feed"):
+    seed("/api/v1/admin/feeds/drafts", json.dumps(dict(
+        id=feed, mode="hosted", kind="raw", displayName="Synthetic")).encode())
+    seed("/api/v1/admin/feeds/" + feed + "/activate", b"")
+    seed("/feeds/" + feed + "/raw/" + name + "/" + pin, payload, "PUT")
+lookup = call(reader, "find_project_artifacts", query, 7)
+assert "result" in lookup and not lookup["result"].get("isError") and pin in json.dumps(lookup)
+for session, feed in ((reader, "beta-feed"), (validated, "alpha-feed")):
+    denied = call(session, "find_project_artifacts", dict(query, feedId=feed), 8)
+    assert denied.get("error") or denied.get("result", {}).get("isError")
+    assert pin not in json.dumps(denied)
+seed("/api/v1/admin/feeds/alpha-feed/deactivate", b"")
+hidden = call(reader, "find_project_artifacts", query, 9)
+assert "unavailable" in json.dumps(hidden) and pin not in json.dumps(hidden)
+print("Keycloak private build discovery passed for exact grant, denial and deactivation.")

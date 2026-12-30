@@ -103,7 +103,8 @@ internal static class DatabaseWorkerProtocol
             result.Columns.Length is < 1 or > DatabaseConnectorExecutor.MaximumColumns ||
             result.Rows.Count > query.MaxRows ||
             result.Columns.Any(column => string.IsNullOrEmpty(column) || column.Length > 128 ||
-                column.Any(char.IsControl)) ||
+                column.Any(char.IsControl) ||
+                (password.Length > 0 && column.Contains(password, StringComparison.Ordinal))) ||
             result.Columns.Distinct(StringComparer.Ordinal).Count() != result.Columns.Length)
             throw new InvalidDataException("The database worker response violates result limits.");
         var columns = result.Columns.ToHashSet(StringComparer.Ordinal);

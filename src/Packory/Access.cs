@@ -174,6 +174,17 @@ public static class Access
             ? RequireGlobalRaw(context, settings)
             : RequireGlobalMcp(context, settings);
 
+    internal static bool CanDiscoverBuilds(HttpContext? context, Settings settings, string feedId)
+    {
+        if (!settings.BuildDiscoveryEnabled || !settings.McpEnabled || context is null ||
+            !FeedDefinition.ValidId(feedId) || ValidatedBearer(context, settings) is not { } jwt)
+            return false;
+        return jwt.FindAll("scope").Concat(jwt.FindAll("scp"))
+            .SelectMany(c => c.Value.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            .Contains("packory.read", StringComparer.Ordinal) &&
+            jwt.FindAll("packory_feed").Any(c => c.Value == feedId + ":read");
+    }
+
     // Validation is never authorized by static catalog credentials or general packory.read.
     // The authenticated OIDC token must carry both the ordinary MCP entry scope
     // and the additional, dedicated validation scope.

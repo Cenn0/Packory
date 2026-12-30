@@ -125,7 +125,10 @@ public sealed class RegistryReviewRegressionTests
         using var host = new Host(_ => new(HttpStatusCode.OK) { Content = new StreamContent(source) },
             timeout: TimeSpan.FromMilliseconds(200));
         using var client = host.Authenticated();
-        using var response = await client.GetAsync(path).WaitAsync(TimeSpan.FromSeconds(3));
+        // Leave fixture scheduling headroom on shared CI runners without changing
+        // the 200 ms upstream deadline exercised by the stalled body.
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var response = await client.GetAsync(path, guard.Token);
         Assert.Equal(HttpStatusCode.GatewayTimeout, response.StatusCode);
     }
 

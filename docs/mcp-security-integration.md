@@ -54,7 +54,7 @@ Imported skills return 202 QUEUED. Review the scanner report before approving; o
 
 Existing pre-scanner Skill versions have no approval record; they must **not** be silently grandfathered. After a tested backup, enable scanning and start the two services. The existing Skills will be temporarily unavailable for public download and MCP distribution until approved.
 
-An administrator may POST to /api/security/skills/backfill?limit=25 with their API bearer credential. This checks existing ZIP content, verifies the manifest, copies it to immutable staging, and queues the matching SHA-256 for scanning. The response contains queued, skipped, inspected and remaining counts. Repeat until remaining is zero. Entries with malformed, missing or oversized ZIPs are skipped and never implicitly approved; examine them separately without disabling the security gate. Every completed scan still needs an explicit review decision before distribution.
+An administrator may POST to `/api/security/skills/backfill?limit=25` with an API bearer credential. This validates existing ZIPs, copies them to immutable staging, and queues the matching SHA-256 for scanning. To continue, pass `next.afterName` and `next.afterVersion` as the corresponding query parameters until `next` is null. The response includes queued, skipped, inspected and remaining counts, plus the coordinates and reason for each skipped revision in `issues`. Skipped entries stay unavailable and count toward `remaining` until repaired and queued. Every completed scan still needs an explicit review decision before distribution.
 
 Example using a runtime-only administrator token:
 
@@ -89,9 +89,10 @@ Both the REST ZIP and `skill.md` delivery endpoints and MCP `skills/get` /
 SHA-256 against the server-side `APPROVED` revision **before distributing those
 bytes**. A storage replacement after approval fails closed even if an S3/local
 cache file is readable. REST returns 404 for inaccessible content. MCP callers
-can inspect `verify_skill_integrity(name, version)`, which reports either an
-approved immutable digest, `integrity_unavailable` for an inaccessible/mismatched
-published revision, or `unavailable` for non-published/revoked revisions.
+can inspect `verify_skill_integrity(name, version)`. The tool returns
+`digest_verified` when the bytes match the approved digest, `digest_computed`
+when enforcement is disabled, `integrity_unavailable` for an inaccessible or
+mismatched published revision, or `unavailable` for non-published or revoked revisions.
 No raw scanner findings, unapproved ZIPs or executable actions are returned.
 
 **Limits:** each read verifies a bounded object and incurs hashing and

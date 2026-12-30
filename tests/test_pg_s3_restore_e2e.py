@@ -4,6 +4,8 @@ Synthetic schema/fixtures, disposable PostgreSQL databases and local S3 buckets.
 This tests the tool's real pg_dump/pg_restore and object-version API paths,
 but does NOT certify an external S3 provider or native Packory client reads.
 """
+import base64
+import hashlib
 import importlib.util
 import io
 import json
@@ -131,6 +133,9 @@ class CoordinatedRestoreIntegrationTests(unittest.TestCase):
     def test_v15_restores_exact_deprecation_messages_and_clear_tombstones(self):
         self.coordinated_restore(15)
 
+    def test_v16_restores_exact_global_npm_digest_ledger(self):
+        self.coordinated_restore(16)
+
     def coordinated_restore(self, version):
         import boto3
         import psycopg
@@ -153,6 +158,11 @@ class CoordinatedRestoreIntegrationTests(unittest.TestCase):
         feed_objects, feed_tags = private_objects() if version >= 10 else ([], [])
         public_maven, private_maven, maven_metadata = maven_objects() if version >= 11 else ([], [], [])
         feed_objects.extend(private_maven)
+        npm_body = b"synthetic-global-npm-archive"
+        npm_revision = ("snapshot-npm", "1.0.0",
+                        base64.b64encode(hashlib.sha512(npm_body).digest()).decode("ascii"),
+                        len(npm_body), "mirror")
+        npm_key = prefix + "npm/" + hashlib.sha256(npm_revision[0].encode()).hexdigest() + "/1.0.0.tgz"
 
         try:
             with psycopg.connect("dbname=" + previous_database, autocommit=True) as admin:
@@ -166,13 +176,15 @@ class CoordinatedRestoreIntegrationTests(unittest.TestCase):
                           *(mod.MAVEN_METADATA_TABLES if version >= 11 else ()),
                           *(mod.FEED_NPM_TAG_TABLES if version >= 13 else ()),
                           *(mod.FEED_CARGO_YANK_TABLES if version >= 14 else ()),
-                          *(mod.FEED_NPM_DEPRECATION_TABLES if version >= 15 else ()))
+                          *(mod.FEED_NPM_DEPRECATION_TABLES if version >= 15 else ()),
+                          *(mod.NPM_DIGEST_TABLES if version >= 16 else ()))
                 for name in tables:
                     if ((version >= 10 and name == "feeds") or
                             (version >= 11 and name in ("maven_assets", "maven_metadata")) or
                             (version >= 13 and name == "feed_npm_tags") or
                             (version >= 14 and name == "feed_cargo_yanks") or
-                            (version >= 15 and name == "feed_npm_deprecations")):
+                            (version >= 15 and name == "feed_npm_deprecations") or
+                            (version >= 16 and name == "npm_digests")):
                         continue
                     source.execute(
                         "CREATE TABLE " + name + " (id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
@@ -253,6 +265,13 @@ class CoordinatedRestoreIntegrationTests(unittest.TestCase):
                             source.execute("INSERT INTO feed_npm_deprecations VALUES(%s,%s,%s,%s,%s)",
                                            (item["feed_id"], item["name"], item["version"],
                                             "Use the next release" if item["feed_id"].startswith("alpha-") else "", fixtures.STAMP))
+                if version >= 16:
+                    source.execute("""CREATE TABLE npm_digests (
+                        name TEXT NOT NULL, version TEXT NOT NULL, sha512 TEXT NOT NULL,
+                        size BIGINT NOT NULL CHECK(size>0),
+                        origin TEXT NOT NULL CHECK(origin IN ('hosted','mirror')),
+                        PRIMARY KEY(name,version))""")
+                    source.execute("INSERT INTO npm_digests VALUES(%s,%s,%s,%s,%s)", npm_revision)
                 before = mod.metadata_fingerprints(source)
                 self.assertEqual(
                     set(before),
@@ -278,6 +297,8 @@ class CoordinatedRestoreIntegrationTests(unittest.TestCase):
                 s3.put_object(Bucket=source_bucket, Key=prefix + mod.feed_asset_key(item), Body=body)
             for item, body in public_maven:
                 s3.put_object(Bucket=source_bucket, Key=prefix + "maven/" + item["path"], Body=body)
+            if version >= 16:
+                s3.put_object(Bucket=source_bucket, Key=npm_key, Body=npm_body)
 
             with tempfile.TemporaryDirectory(prefix="packory-pgs3-ci-") as folder:
                 archive = Path(folder) / "snapshot"
@@ -285,14 +306,15 @@ class CoordinatedRestoreIntegrationTests(unittest.TestCase):
                 saved = mod.backup(
                     archive, s3, source_bucket, prefix, max_bytes=1024 * 1024)
                 self.assertEqual(mod.SCHEMA, saved["schema"])
-                self.assertEqual(4 + len(feed_objects) + len(public_maven), len(saved["objects"]))
+                self.assertEqual(4 + len(feed_objects) + len(public_maven) + (version >= 16), len(saved["objects"]))
                 self.assertEqual(1, len(saved["delete_markers"]))
                 self.assertEqual(before, saved["postgres"]["table_fingerprints"])
                 self.assertEqual(version, saved["postgres"]["database_schema_version"])
                 self.assertEqual(saved, mod.verify(archive))
 
                 os.environ["PGDATABASE"] = target_db
-                self.assertEqual(2 + len(feed_objects) + len(public_maven), mod.restore(archive, s3, target_bucket))
+                self.assertEqual(2 + len(feed_objects) + len(public_maven) + (version >= 16),
+                                 mod.restore(archive, s3, target_bucket))
                 with psycopg.connect("dbname=" + target_db, autocommit=True) as restored:
                     self.assertEqual(before, mod.metadata_fingerprints(restored))
                     if version >= 10:
@@ -307,6 +329,10 @@ class CoordinatedRestoreIntegrationTests(unittest.TestCase):
                     if version >= 15:
                         self.assertEqual(["Use the next release", ""],
                             [row["message"] for row in mod.feed_references(restored)["npm_deprecations"]])
+                    if version >= 16:
+                        self.assertEqual(npm_revision, restored.execute(
+                            "SELECT name,version,sha512,size,origin FROM npm_digests").fetchone())
+                        self.assertEqual(npm_body, s3.get_object(Bucket=target_bucket, Key=npm_key)["Body"].read())
                     if version >= 11:
                         self.assertEqual(saved["maven_references"], mod.maven_references(restored))
                         restored_metadata = mod.maven_references(restored)["metadata"]

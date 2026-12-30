@@ -126,6 +126,37 @@ public sealed class RawArtifactTests
     }
 
     [Fact]
+    public async Task Raw_RejectsChunkedBodyBeforeCreatingPublicationIntent()
+    {
+        using var host = new Host();
+        using var client = host.CreateClient();
+        using var request = Request(HttpMethod.Put, "/raw/length-fixture/1.0.0", Write);
+        request.Headers.TransferEncodingChunked = true;
+        var body = new System.IO.Pipelines.Pipe();
+        await body.Writer.CompleteAsync();
+        request.Content = new StreamContent(body.Reader.AsStream());
+        using var rejected = await client.SendAsync(request);
+        Assert.Equal(HttpStatusCode.LengthRequired, rejected.StatusCode);
+        Assert.Empty(host.Services.GetRequiredService<IPackageDatabase>().PendingPublications());
+        Assert.False(File.Exists(Path.Combine(host.DataDirectory, "blobs", "raw", "length-fixture",
+            "1.0.0", "payload.blob")));
+    }
+
+    [Fact]
+    public async Task Raw_StoresBuildMetadataVersions()
+    {
+        using var host = new Host();
+        using var client = host.CreateClient();
+        const string uri = "/raw/version-fixture/1.2.3%2Bbuild";
+        var bytes = Encoding.UTF8.GetBytes("version fixture");
+        using var published = await client.SendAsync(Request(HttpMethod.Put, uri, Write, bytes));
+        Assert.Equal(HttpStatusCode.Created, published.StatusCode);
+        using var fetched = await client.SendAsync(Request(HttpMethod.Get, uri, Read));
+        Assert.Equal(HttpStatusCode.OK, fetched.StatusCode);
+        Assert.Equal(bytes, await fetched.Content.ReadAsByteArrayAsync());
+    }
+
+    [Fact]
     public async Task Raw_EnforcesNamespaceBoundariesAndRejectsInvalidInput()
     {
         using var host = new Host(cfg => cfg.WriteNamespaces = ["raw:approved.*"]);
@@ -185,7 +216,7 @@ public sealed class RawArtifactTests
         {
             var db = new Database(new Settings { DataDirectory = root });
             db.Initialize();
-            Assert.Equal(15, SchemaVersionGuard.Current);
+            Assert.Equal(16, SchemaVersionGuard.Current);
             Assert.True(db.PublishRaw("example", "1.0.0", "application/octet-stream",
                 new string('a', 64), 2, "synthetic"));
             db.Initialize();

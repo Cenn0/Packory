@@ -61,6 +61,11 @@ Private feed tests additionally exercise independently authorized same-name revi
 - Search (indexed packages): `GET /nuget/v3/search?q={text}&skip=0&take=20`
 - Hosted publish: `PUT /nuget/v3/push` with multipart/form-data and `X-NuGet-ApiKey`
 
+Global registration discovers exact hosted package IDs and sorts versions
+semantically before paging. A hosted registration page or leaf returns 503
+if a referenced package is missing, corrupt, or lacks a recorded SHA-512.
+An upstream entry for the same version cannot replace the hosted entry.
+
 Global and private NuGet package parsing uses a bounded ZIP profile: at most
 10,000 entries, a central directory no larger than 4 MiB, and exactly one root
 `.nuspec` whose actual decompressed bytes are at most 1 MiB. Multi-disk and
@@ -86,6 +91,17 @@ Run `dotnet restore --configfile NuGet.Config` after adding a dependency. Networ
 **Important:** the experimental does not expose a fully featured NuGet server API: symbols, vulnerability resources, unlisting, repository signatures, and advanced NuGet protocol behaviors are not included. NuGet client compatibility is tested incrementally and should be treated as **basic** until the live smoke workflow succeeds.
 
 ## npm
+
+Global hosted publishes validate the tarball layout and its package identity.
+New hosted and mirrored tarballs are bound to a SHA-512 and byte length in
+the metadata database. A mirror refetch must match that binding even when
+upstream metadata changes. Older cached entries without a binding still
+require their existing integrity evidence. If the bytes of such a mirror
+entry are missing, download returns 503. Restore the original bytes and
+metadata from a verified backup.
+
+Global Raw writes at `PUT /raw/{name}/{version}` require a positive
+`Content-Length`. An unknown length returns 411 and a zero length returns 400.
 
 - Packument: `GET /npm/{package}` (including scoped package names)
 - Version metadata: `GET /npm/{package}/{version}`
@@ -227,8 +243,19 @@ The authenticated Streamable HTTP endpoint is `/mcp`. It requires an explicit gl
 | `skills/get` | Exact approved manifest, file digests and canonical resource URIs |
 | `resources/directory/read` | Direct children of one approved directory; at most 100 entries, archive/directory-bound `nextCursor` |
 | `resources/read` | Exact approved file bytes, text or binary as appropriate |
+| `find_skill_sections(query, name?, version?, cursor?)` | Bounded heading search in approved global Skills. Returns references without section bodies. |
+| `read_skill_section(uri, archiveSha256, startLine, offset=0)` | One verified Markdown section with optional continuation. |
 
 Continue each page with the returned cursor and the original query/kind/name/directory. Cursors grant no permissions and are not historical snapshots. Invalid or mismatched parameters return MCP `InvalidParams` (`-32602`). Skill eligibility is applied before artifact page limits and rechecked for content delivery; private-feed records are excluded from global discovery. See [MCP integration](mcp-security-integration.md) for URI, digest, caching and OAuth metadata behavior.
+
+### Skill section discovery prototype
+
+The read-only section tools apply only to the approved global catalog with Skill approval enforcement enabled.
+`find_skill_sections` ranks literal terms against Markdown headings, paths and section text. Results contain a heading and a reference (`uri`, `archiveSha256`, `startLine`), without the section text. Pass both `name` and `version` for exact revision search. Catalog search ranks up to 64 approved revisions together, with a 16 MiB window budget measured after examining each archive. Headings that contain every query term rank above partial matches. Pages contain up to twelve hits. Approval and digest are rechecked before a hit is returned. Continue with the same query and `nextCursor` even if a page is empty. Cached pages also reverify the selected archive bytes within a bounded read budget. Restart search if a cursor has expired or its cached window was evicted. A window is limited to 512 ranked hits and reports `truncated` when it drops lower-ranked hits. Narrow the query or select an exact revision for more focused results.
+
+Pass the three reference fields to `read_skill_section`. An available result includes `status` and `text`. When present, `nextOffset` continues the section in chunks of at most 4,096 UTF-16 code units while preserving Unicode characters. Reuse the same reference for each chunk. Current publication, approval and archive SHA-256 are checked on each call. A stale, revoked or missing reference returns `status: unavailable` without text.
+
+The on-demand index covers standalone ATX headings (`#` through `######`) outside delimited leading frontmatter, fenced code and indented list continuations. It indexes up to 256 headings per file. Each section ends at the next standalone heading. The scan starts with `SKILL.md` and covers up to sixteen bounded UTF-8 Markdown files per revision. It uses the existing per-file and aggregate Markdown byte limits. Treat returned Markdown as document content. The tools do not run it or contact a model provider.
 
 ## Read-only Skill quality
 
@@ -392,3 +419,15 @@ A null/omitted password retains the existing encrypted credential unless its con
 Unknown fields, duplicate JSON properties, invalid typed values and bodies above 64 KiB are rejected. Arguments are bounded to 32 KiB of UTF-8 JSON. Decimal literals are limited to 128 characters and must be exactly representable as a .NET decimal; rounding and nonzero underflow are rejected before credential access. Typical status codes are 400 for invalid input, 401/403 for authentication or denied execution, 404 for an unknown individual definition, 409 for stale revisions/reserved IDs, 429 with `Retry-After: 2` for a busy gate, 502 for an opaque provider failure, 503 for unavailable writer/keyring and 504 for an application deadline. Database-provider error text is never relayed to clients. A probe proves only connection and the fixed SELECT, not effective database permission safety.
 
 **MCP access:** `list_database_queries` returns only enabled named contracts granted to the caller, excluding SQL, hostnames, usernames and credentials. `run_database_query(connectorId, queryName, argumentsJson)` accepts only an approved name and a JSON-object string. Both require a cryptographically validated OIDC bearer with `packory.read`, `packory.database.read` and exact `packory_database=connector-id:queryName` claims. Wildcards, unrelated read/write tokens and an administrator scope without exact database grants do not authorize this capability. Administrative REST tests remain separate. Query results are untrusted external content.
+
+## Private build handoff
+
+The [build-v1 client and acceptance checks](build-handoff.md) use the existing private Raw routes. Cross-host acceptance and recovery require separate evidence.
+
+## Private build receipt discovery
+
+[Private build lookup](build-handoff.md#private-discovery) adds opt-in
+find_project_artifacts for an explicitly authorized OIDC reader of one
+private Raw feed. PACKORY_BUILD_DISCOVERY_ENABLED defaults to false.
+Managed feed readers use the CLI. The global catalog remains unchanged.
+Broader feed enumeration and native installation guidance remain open.
