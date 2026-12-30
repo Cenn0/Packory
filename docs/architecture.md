@@ -61,9 +61,21 @@ SQLite remains the default **single-instance** profile; PostgreSQL metadata and 
 
 `origin` in the unified catalog is `hosted` or `mirror`. Upstream packages enter the catalog after artifact download, not merely after metadata lookup. Hosted npm versions enter after successful upload. Skills are staged and become discoverable only when the active release policy allows them; MCP artifact pagination applies that approval predicate before the database page limit. Search is not federated across remote registries.
 
-### Private artifact visibility and schema V15
+### Private artifact visibility and schema V16
 
-The current schema is **V15**. V15 adds audited per-feed npm deprecation overlays without rewriting published bundles. V12 admits group-level Maven plugin metadata; V13 adds feed-local npm dist-tag pointers; V14 adds feed-local Cargo yank state. Mutable pointers are transactionally audited and restored separately from immutable package bytes. Its additive `maven_metadata` table stores exact publisher XML and digests under `(scope,path)` with atomic metadata/audit updates. Existing private ledgers remain unchanged. `feed_assets` stores immutable native identities as `(feed_id, kind, path)`, along with name/version, media type, SHA-256 and length. It covers Raw, Maven, Go, npm, Cargo, PyPI and OCI. `feed_nuget_versions` retains the existing NuGet SHA-512 identity. `feed_oci_tags` stores feed/repository/tag pointers separately from immutable manifest records. The V10 migration preserves prior private rows and keys; it does not migrate global coordinates into feeds.
+The current schema is **V16**. It adds `npm_digests` for the SHA-512 and byte
+length of newly published or mirrored global npm tarballs. Existing cached
+rows keep their established integrity checks. A mirror entry with neither
+stored bytes nor a recorded digest requires recovery from a verified backup.
+V15 adds audited per-feed npm deprecation overlays without
+rewriting published bundles. Earlier migrations introduced group-level Maven
+metadata, feed-local npm dist-tag pointers and feed-local Cargo yank state.
+Mutable pointers are audited and restored separately from immutable bytes.
+`feed_assets` stores private package identities by feed, kind and path, with
+coordinates, media type, SHA-256 and length. Private NuGet keeps its SHA-512
+records in `feed_nuget_versions`, and `feed_oci_tags` stores pointers separately
+from immutable manifests. The V10 migration preserves prior private rows and
+keys.
 
 For npm/Cargo/PyPI, one bundle contains a bounded metadata envelope and the original package payload. The envelope binds feed, kind, canonical path, native name/version, payload length and SHA-256. A read first verifies the ledger's digest and length for the complete object, then the envelope identity and payload checksum, and finally the adapter's protocol metadata. Thus a valid-looking manifest cannot make substituted package bytes visible. Go applies the same principle to one immutable `.info`/`.mod`/`.zip` triplet. Maven and Raw retain their file identities; OCI keeps feed/repository-scoped digest objects.
 

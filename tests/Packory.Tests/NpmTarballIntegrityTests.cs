@@ -1,7 +1,10 @@
+using System.Formats.Tar;
+using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -44,7 +47,23 @@ public sealed class NpmTarballIntegrityTests
         }
     }
 
-    private static byte[] Tarball => [0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0];
+    internal static byte[] CreateArchive(string name, string version, string description = "Synthetic package")
+    {
+        using var output = new MemoryStream();
+        using (var gzip = new GZipStream(output, CompressionLevel.Fastest, leaveOpen: true))
+        using (var tar = new TarWriter(gzip, TarEntryFormat.Ustar, leaveOpen: true))
+        using (var manifest = new MemoryStream(JsonSerializer.SerializeToUtf8Bytes(new { name, version, description })))
+        {
+            tar.WriteEntry(new UstarTarEntry(TarEntryType.RegularFile, "package/package.json")
+            {
+                DataStream = manifest,
+                ModificationTime = DateTimeOffset.UnixEpoch
+            });
+        }
+        return output.ToArray();
+    }
+
+    private static byte[] Tarball => CreateArchive("local-demo", "1.0.0");
 
     private static string PackageJson(byte[] bytes) =>
         new JsonObject
@@ -73,19 +92,22 @@ public sealed class NpmTarballIntegrityTests
     {
         using var host = new Host();
         using var client = host.AuthenticatedClient();
-        using (var content = new StringContent(PackageJson(Tarball), Encoding.UTF8, "application/json"))
+        var tarball = Tarball;
+        using (var content = new StringContent(PackageJson(tarball), Encoding.UTF8, "application/json"))
         using (var published = await client.PutAsync("/npm/local-demo", content))
             Assert.Equal(HttpStatusCode.Created, published.StatusCode);
+        var digest = host.Services.GetRequiredService<IPackageDatabase>().GetNpmDigest("local-demo", "1.0.0");
+        Assert.Equal(new NpmDigest(Convert.ToBase64String(SHA512.HashData(tarball)), tarball.LongLength, "hosted"), digest);
         const string url = "/npm/local-demo/-/1.0.0.tgz";
         using (var valid = await client.GetAsync(url))
         {
             Assert.Equal(HttpStatusCode.OK, valid.StatusCode);
-            Assert.Equal(Tarball, await valid.Content.ReadAsByteArrayAsync());
+            Assert.Equal(tarball, await valid.Content.ReadAsByteArrayAsync());
         }
 
         var file = Path.Combine(host.Root, "blobs",
             NpmEndpoints.NpmKey("local-demo", "1.0.0").Replace('/', Path.DirectorySeparatorChar));
-        var corrupt = Tarball.ToArray();
+        var corrupt = tarball.ToArray();
         if (mutation == "alter") corrupt[4] ^= 0x5a;
         if (mutation == "truncate") corrupt = corrupt[..4];
         if (mutation == "extend") corrupt = [.. corrupt, 1, 2];
@@ -101,29 +123,33 @@ public sealed class NpmTarballIntegrityTests
         Assert.Empty(await ranged.Content.ReadAsByteArrayAsync());
     }
 
-    [Fact]
-    public async Task StoredManifestMissingMakesHostedBytesUnavailable()
+    [Theory]
+    [InlineData("other-package", "1.0.0")]
+    [InlineData("local-demo", "2.0.0")]
+    public async Task GlobalPublishRejectsWrongArchiveCoordinates(string name, string version)
     {
         using var host = new Host();
         using var client = host.AuthenticatedClient();
-        using (var content = new StringContent(PackageJson(Tarball), Encoding.UTF8, "application/json"))
-        using (var published = await client.PutAsync("/npm/local-demo", content))
-            Assert.Equal(HttpStatusCode.Created, published.StatusCode);
-        // The hosted checksum is persisted in the DB, not recomputed from the suspect file.
-        // The parser also rejects invalid or downgraded claims independently below.
-        var hosted = "{\"name\":\"local-demo\",\"version\":\"1.0.0\",\"dist\":{}}";
-        Assert.Null(NpmTarballIntegrity.ParseExpected(hosted, "local-demo", "1.0.0", false));
+        using var content = new StringContent(PackageJson(CreateArchive(name, version)), Encoding.UTF8, "application/json");
+        using var published = await client.PutAsync("/npm/local-demo", content);
+        Assert.Equal(HttpStatusCode.BadRequest, published.StatusCode);
+        var db = host.Services.GetRequiredService<IPackageDatabase>();
+        Assert.Null(db.GetNpmDigest("local-demo", "1.0.0"));
+        Assert.Null(db.NpmVersion("local-demo", "1.0.0"));
+        Assert.Empty(db.PendingPublications());
+        Assert.Null(host.Services.GetRequiredService<BlobStore>().Existing(NpmEndpoints.NpmKey("local-demo", "1.0.0")));
     }
 
     [Fact]
     public void MirrorPackumentMustBindDigestToExactNameAndVersion()
     {
-        var digest = Convert.ToBase64String(SHA512.HashData(Tarball));
+        var bytes = SHA512.HashData(Tarball);
+        var digest = Convert.ToBase64String(bytes);
         var json = "{\"name\":\"local-demo\",\"versions\":{\"1.0.0\":{\"name\":\"local-demo\",\"version\":\"1.0.0\",\"dist\":{\"integrity\":\"sha512-" + digest + "\"}}}}";
         var expected = NpmTarballIntegrity.ParseExpected(json, "local-demo", "1.0.0", true);
         Assert.NotNull(expected);
         Assert.Equal("sha512", expected.Algorithm);
-        Assert.Equal(SHA512.HashData(Tarball), expected.Bytes);
+        Assert.Equal(bytes, expected.Bytes);
         Assert.Null(NpmTarballIntegrity.ParseExpected(json, "other", "1.0.0", true));
         Assert.Null(NpmTarballIntegrity.ParseExpected(json, "local-demo", "2.0.0", true));
         Assert.Null(NpmTarballIntegrity.ParseExpected(json, "local-demo", "1.0.0", false));

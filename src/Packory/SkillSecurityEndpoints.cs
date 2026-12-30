@@ -66,6 +66,11 @@ public static class SkillSecurityEndpoints
                 return Results.Json(new { error = "Publication recovery required." },
                     statusCode: StatusCodes.Status503ServiceUnavailable);
             }
+            catch (InvalidOperationException) when (
+                !ctx.RequestServices.GetRequiredService<PostgresSingleWriterLease>().IsHeld())
+            {
+                return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+            }
         }).RequireRateLimiting("publish");
 
         app.MapPost("/api/security/skills/{name}/{version}/decline", async (
@@ -123,53 +128,86 @@ public static class SkillSecurityEndpoints
         // quarantine namespace. No legacy revision is grandfathered as APPROVED.
         app.MapPost("/api/security/skills/backfill", async (
             Settings settings, IPackageDatabase database, BlobStore blobs,
-            SkillSecurityStore security, ArtifactLocks locks, HttpContext ctx, int? limit) =>
+            SkillSecurityStore security, ArtifactLocks locks, PostgresSingleWriterLease writerLease,
+            HttpContext ctx, int? limit, string? afterName, string? afterVersion) =>
         {
             if (Access.RequireAdmin(ctx, settings) is { } denied) return denied;
             if (settings.InstanceRole == "reader" || !settings.SkillSecurityEnforced)
                 return Results.Conflict(new { error = "Writer with skill enforcement is required." });
             if (limit is < 1 or > 100) return Results.BadRequest(new { error = "limit must be 1..100." });
-            var entries = database.Skills().Where(skill =>
+            if ((afterName is null) != (afterVersion is null) ||
+                (afterName is not null && (!Names.Skill(afterName) || !Names.Version(afterVersion))))
+                return Results.BadRequest(new { error = "Supply both valid pagination coordinates." });
+            var size = limit ?? 25;
+            var candidates = database.Skills().Where(skill =>
                     Names.Skill(skill.Name) && Names.Version(skill.Version) &&
+                    (afterName is null || string.CompareOrdinal(skill.Name, afterName) > 0 ||
+                     (skill.Name == afterName && string.CompareOrdinal(skill.Version, afterVersion) > 0)))
+                .OrderBy(skill => skill.Name, StringComparer.Ordinal)
+                .ThenBy(skill => skill.Version, StringComparer.Ordinal)
+                .Where(skill =>
                     security.Get(skill.Name, skill.Version) is null)
-                .Take(limit ?? 25).ToArray();
+                .Take(size + 1).ToArray();
+            var entries = candidates.Take(size).ToArray();
             var queued = 0;
-            var skipped = 0;
+            var issues = new List<object>();
             var maxBytes = Math.Min(settings.MaxArtifactBytes, 20L * 1024 * 1024);
             foreach (var skill in entries)
             {
                 using var gate = await locks.AcquireAsync("skill", skill.Name, skill.Version, ctx.RequestAborted);
+                if (!writerLease.IsHeld()) return Results.StatusCode(503);
                 if (security.Get(skill.Name, skill.Version) is not null) continue;
-                var source = blobs.Existing(SkillEndpoints.SkillKey(skill.Name, skill.Version));
-                if (source is null || new FileInfo(source).Length > maxBytes)
+                byte[] bytes;
+                try
                 {
-                    skipped++;
+                    var source = await blobs.ExistingAsync(SkillEndpoints.SkillKey(skill.Name, skill.Version), ctx.RequestAborted);
+                    if (source is null)
+                    {
+                        issues.Add(new { skill.Name, skill.Version, reason = "missing_archive" });
+                        continue;
+                    }
+                    await using var input = File.OpenRead(source);
+                    bytes = await BlobStore.ReadBoundedAsync(input, maxBytes, ctx.RequestAborted);
+                }
+                catch (PayloadTooLargeException)
+                {
+                    issues.Add(new { skill.Name, skill.Version, reason = "oversized_archive" });
                     continue;
                 }
-                var bytes = await File.ReadAllBytesAsync(source, ctx.RequestAborted);
                 SkillEndpoints.SkillManifest manifest;
                 try { manifest = SkillEndpoints.InspectZip(bytes); }
-                catch (InvalidDataException) { skipped++; continue; }
+                catch (InvalidDataException)
+                {
+                    issues.Add(new { skill.Name, skill.Version, reason = "invalid_archive" });
+                    continue;
+                }
                 if (manifest.Name != skill.Name)
                 {
-                    skipped++;
+                    issues.Add(new { skill.Name, skill.Version, reason = "name_mismatch" });
                     continue;
                 }
                 var digest = Convert.ToHexStringLower(
                     System.Security.Cryptography.SHA256.HashData(bytes));
                 var stagingKey = $"skill-staging/{digest}.zip";
-                var existing = blobs.Existing(stagingKey);
+                var existing = await blobs.ExistingAsync(stagingKey, ctx.RequestAborted);
                 if (existing is not null &&
                     SkillScanCoordinator.HashFile(existing) != digest)
                     return Results.StatusCode(503);
-                if (existing is null && !await blobs.PutAsync(stagingKey,
-                    new MemoryStream(bytes, false), maxBytes, ctx.RequestAborted))
-                    return Results.Conflict(new { error = "Staging collision; investigate storage." });
+                if (existing is null)
+                {
+                    if (!writerLease.IsHeld()) return Results.StatusCode(503);
+                    using var input = new MemoryStream(bytes, false);
+                    if (!await blobs.PutAsync(stagingKey, input, maxBytes, ctx.RequestAborted))
+                        return Results.Conflict(new { error = "Staging collision; investigate storage." });
+                }
+                if (!writerLease.IsHeld()) return Results.StatusCode(503);
                 if (security.TryStage(skill.Name, skill.Version, skill.Description, digest, stagingKey))
                     queued++;
             }
             ctx.Response.Headers.CacheControl = "no-store";
-            return Results.Ok(new { queued, skipped, inspected = entries.Length,
+            var next = candidates.Length > size
+                ? new { afterName = entries[^1].Name, afterVersion = entries[^1].Version } : null;
+            return Results.Ok(new { queued, skipped = issues.Count, inspected = entries.Length, issues, next,
                 remaining = database.Skills().Count(skill =>
                     Names.Skill(skill.Name) && Names.Version(skill.Version) &&
                     security.Get(skill.Name, skill.Version) is null) });

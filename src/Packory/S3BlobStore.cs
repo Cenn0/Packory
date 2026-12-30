@@ -52,7 +52,7 @@ public sealed class S3BlobStore : BlobStore, IDisposable
         return _prefix + key;
     }
 
-    private async Task<bool> RemoteExistsAsync(string key, CancellationToken ct)
+    internal async Task<bool> RemoteExistsAsync(string key, CancellationToken ct)
     {
         try
         {
@@ -137,10 +137,15 @@ public sealed class S3BlobStore : BlobStore, IDisposable
     public override bool Contains(string key) =>
         RemoteExistsAsync(key, CancellationToken.None).ConfigureAwait(false).GetAwaiter().GetResult();
 
-    public override string? Existing(string key)
+    public override Task<bool> ContainsAsync(string key, CancellationToken ct) => RemoteExistsAsync(key, ct);
+
+    public override string? Existing(string key) =>
+        ExistingAsync(key, CancellationToken.None).ConfigureAwait(false).GetAwaiter().GetResult();
+
+    public override async Task<string?> ExistingAsync(string key, CancellationToken ct)
     {
         // The S3 bucket is authoritative, not a stale local file after remote deletion.
-        if (!Contains(key))
+        if (!await RemoteExistsAsync(key, ct).ConfigureAwait(false))
         {
             DeleteCached(key);
             return null;
@@ -149,12 +154,12 @@ public sealed class S3BlobStore : BlobStore, IDisposable
         var path = base.Existing(key);
         if (path is null)
         {
-            using var response = _client.GetObjectAsync(new GetObjectRequest
+            using var response = await _client.GetObjectAsync(new GetObjectRequest
             {
                 BucketName = _bucket, Key = ObjectKey(key)
-            }).ConfigureAwait(false).GetAwaiter().GetResult();
-            var completed = base.PutAsync(key, response.ResponseStream, _maxReadBytes,
-                CancellationToken.None).ConfigureAwait(false).GetAwaiter().GetResult();
+            }, ct).ConfigureAwait(false);
+            var completed = await base.PutAsync(key, response.ResponseStream, _maxReadBytes,
+                ct).ConfigureAwait(false);
             path = base.Existing(key);
             if (!completed && path is null)
                 throw new IOException("S3 local materialization failed");
@@ -168,7 +173,7 @@ public sealed class S3BlobStore : BlobStore, IDisposable
         {
             var expected = Path.GetFileNameWithoutExtension(key);
             using var input = File.OpenRead(path!);
-            var actual = Convert.ToHexStringLower(SHA256.HashData(input));
+            var actual = Convert.ToHexStringLower(await SHA256.HashDataAsync(input, ct).ConfigureAwait(false));
             if (!string.Equals(expected, actual, StringComparison.Ordinal))
             {
                 DeleteCached(key);
@@ -252,7 +257,8 @@ public sealed class S3BlobStore : BlobStore, IDisposable
     /// conditional deletion. A crash before DB PrepareQuarantine leaves the original
     /// untouched; its extra archive is intentionally not garbage-collected.
     /// </summary>
-    public async Task<QuarantineEvidence> ArchiveOrphanAsync(string key, CancellationToken ct)
+    public async Task<QuarantineEvidence> ArchiveOrphanAsync(string key, CancellationToken ct,
+        Action? requireWriter = null)
     {
         var original = ObjectKey(key);
         var info = await _client.GetObjectMetadataAsync(new GetObjectMetadataRequest
@@ -271,6 +277,7 @@ public sealed class S3BlobStore : BlobStore, IDisposable
         var recovery = "recovery/quarantine/" + Guid.NewGuid().ToString("N") + "/" + key;
         using (var input = new MemoryStream(payload, writable: false))
         {
+            requireWriter?.Invoke();
             var saved = await _client.PutObjectAsync(new PutObjectRequest
             {
                 BucketName = _bucket, Key = ObjectKey(recovery),
@@ -300,7 +307,8 @@ public sealed class S3BlobStore : BlobStore, IDisposable
     }
 
     /// <summary>Never delete without an already persisted and verified archive.</summary>
-    public async Task DeleteOriginalConditionallyAsync(QuarantineEvidence evidence, CancellationToken ct)
+    public async Task DeleteOriginalConditionallyAsync(QuarantineEvidence evidence, CancellationToken ct,
+        Action? requireWriter = null)
     {
         await VerifyArchivedAsync(evidence, ct);
         try
@@ -319,6 +327,7 @@ public sealed class S3BlobStore : BlobStore, IDisposable
         }
         try
         {
+            requireWriter?.Invoke();
             await _client.DeleteObjectAsync(new DeleteObjectRequest
             {
                 BucketName = _bucket, Key = ObjectKey(evidence.Key),

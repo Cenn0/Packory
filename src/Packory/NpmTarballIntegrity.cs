@@ -41,13 +41,8 @@ public static class NpmTarballIntegrity
                     integrity.ValueKind != JsonValueKind.String) return null;
                 var sri = integrity.GetString()!;
                 if (!sri.StartsWith("sha512-", StringComparison.Ordinal)) return null;
-                try
-                {
-                    var digest = Convert.FromBase64String(sri[7..]);
-                    return digest.Length == 64 && Convert.ToBase64String(digest) == sri[7..]
-                        ? new ExpectedDigest("sha512", digest) : null;
-                }
-                catch (FormatException) { return null; }
+                var digest = DecodeSha512(sri[7..]);
+                return digest is null ? null : new ExpectedDigest("sha512", digest);
             }
 
             // Some previously cached npm metadata contains only legacy shasum.
@@ -61,35 +56,61 @@ public static class NpmTarballIntegrity
         catch (JsonException) { return null; }
     }
 
+    internal static byte[]? DecodeSha512(string? value)
+    {
+        if (value is not { Length: 88 }) return null;
+        try
+        {
+            var bytes = Convert.FromBase64String(value);
+            return bytes.Length == 64 && Convert.ToBase64String(bytes) == value ? bytes : null;
+        }
+        catch (FormatException) { return null; }
+    }
+
+    internal static async Task<bool> VerifyRecordedAsync(string file, string origin, NpmDigest recorded,
+        CancellationToken ct)
+    {
+        var digest = DecodeSha512(recorded.Sha512);
+        return digest is not null && recorded.Origin == origin && recorded.Size > 0 &&
+            await VerifyFileAsync(file, new ExpectedDigest("sha512", digest), recorded.Size, ct);
+    }
+
     public static async Task<bool> VerifyAsync(string file, string origin, string name,
         string version, IPackageDatabase db, BlobStore blobs, Settings settings, CancellationToken ct)
     {
-        string? json;
-        if (origin == "hosted")
+        var expected = origin switch
         {
-            json = db.NpmVersion(name, version);
-        }
-        else if (origin == "mirror")
-        {
-            var metadata = blobs.Existing("npm-metadata/" + Names.HashName(name) + ".json");
-            if (metadata is null) return false;
-            try
-            {
-                var info = new FileInfo(metadata);
-                if (info.Length > settings.MaxMetadataBytes) return false;
-                json = await File.ReadAllTextAsync(metadata, ct);
-            }
-            catch (IOException) { return false; }
-            catch (UnauthorizedAccessException) { return false; }
-        }
-        else return false;
+            "hosted" => ParseExpected(db.NpmVersion(name, version), name, version, packument: false),
+            "mirror" => await CachedMirrorExpectedAsync(name, version, blobs, settings, ct),
+            _ => null
+        };
+        return expected is not null && await VerifyFileAsync(file, expected, null, ct);
+    }
 
-        var expected = ParseExpected(json, name, version, packument: origin == "mirror");
-        if (expected is null) return false;
+    internal static async Task<ExpectedDigest?> CachedMirrorExpectedAsync(string name, string version,
+        BlobStore blobs, Settings settings, CancellationToken ct)
+    {
+        var metadata = await blobs.ExistingAsync(NpmEndpoints.MetadataKey(name), ct);
+        if (metadata is null) return null;
+        try
+        {
+            var info = new FileInfo(metadata);
+            if (info.Length > settings.MaxMetadataBytes) return null;
+            var json = await File.ReadAllTextAsync(metadata, ct);
+            return ParseExpected(json, name, version, packument: true);
+        }
+        catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
+    }
+
+    private static async Task<bool> VerifyFileAsync(string file, ExpectedDigest expected, long? size,
+        CancellationToken ct)
+    {
         try
         {
             await using var stream = new FileStream(file, FileMode.Open, FileAccess.Read,
                 FileShare.Read, 81920, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            if (size.HasValue && stream.Length != size.Value) return false;
             var actual = expected.Algorithm == "sha512"
                 ? await SHA512.HashDataAsync(stream, ct)
                 : await SHA1.HashDataAsync(stream, ct);

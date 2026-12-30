@@ -79,6 +79,7 @@ public interface IPackageDatabase
         string sha512, long size);
     NugetDigest? GetNugetDigest(string name, string version);
     IReadOnlyList<string> Versions(string kind, string name);
+    IReadOnlyList<string> HostedNugetVersions(string name);
     IReadOnlyList<CatalogEntry> Search(string query, string? kind, int limit);
     IReadOnlyList<CatalogEntry> SearchPage(string query, string? kind, int limit, int offset);
     bool OciHasBlob(string repository, string digest);
@@ -100,7 +101,10 @@ public interface IPackageDatabase
     string? PackageOrigin(string kind, string name, string version);
     bool HasPackage(string kind, string name, string version);
     bool PutNpmVersion(string name, string version, string json, string description,
-        IReadOnlyDictionary<string, string> tags, string actor);
+        IReadOnlyDictionary<string, string> tags, string actor, string sha512, long size);
+    NpmDigest? GetNpmDigest(string name, string version);
+    IReadOnlyDictionary<string, NpmDigest> NpmDigests(string name);
+    bool UpsertNpmMirror(string name, string version, string description, string sha512, long size);
     string? NpmVersion(string name, string version);
     (Dictionary<string, string> Versions, Dictionary<string, string> Tags) NpmHosted(string name);
     bool AddSkill(string name, string version, string description, string actor);

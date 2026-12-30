@@ -68,7 +68,8 @@ public sealed class McpProtocolTests(ITestOutputHelper output)
 
         public async Task<(string Digest, Dictionary<string, byte[]> Files)> Publish(
             string name, string version = "1.0.0", Dictionary<string, byte[]>? extraFiles = null,
-            string extraFrontmatter = "", bool legacyInvalidFixture = false, string body = "# Fixture\n")
+            string extraFrontmatter = "", bool legacyInvalidFixture = false, string body = "# Fixture\n",
+            bool review = true)
         {
             var files = new Dictionary<string, byte[]>(StringComparer.Ordinal)
             {
@@ -94,12 +95,15 @@ public sealed class McpProtocolTests(ITestOutputHelper output)
             Assert.True(await blobs.PutAsync(SkillEndpoints.SkillKey(name, version),
                 new MemoryStream(archive, writable: false), archive.LongLength + 1,
                 CancellationToken.None));
-            Assert.True(security.TryStage(name, version, "Inert protocol fixture", digest,
-                "skill-staging/" + digest + ".zip"));
-            Assert.True(security.SaveResult(name, version, digest, "NEEDS_REVIEW", 0,
-                "SAFE", "{}"));
-            Assert.True(security.TryTransition(name, version, digest, "NEEDS_REVIEW",
-                "APPROVED", "synthetic-reviewer", "Inert protocol fixture"));
+            if (review)
+            {
+                Assert.True(security.TryStage(name, version, "Inert protocol fixture", digest,
+                    "skill-staging/" + digest + ".zip"));
+                Assert.True(security.SaveResult(name, version, digest, "NEEDS_REVIEW", 0,
+                    "SAFE", "{}"));
+                Assert.True(security.TryTransition(name, version, digest, "NEEDS_REVIEW",
+                    "APPROVED", "synthetic-reviewer", "Inert protocol fixture"));
+            }
             Assert.True(db.AddSkill(name, version, "Inert protocol fixture", "synthetic-fixture"));
             return (digest, files);
         }
@@ -108,6 +112,45 @@ public sealed class McpProtocolTests(ITestOutputHelper output)
             Assert.True(Services.GetRequiredService<SkillSecurityStore>().TryTransition(
                 name, version, digest, "APPROVED", "REVOKED", "synthetic-reviewer",
                 "Protocol revocation fixture"));
+    }
+
+    [Fact]
+    public async Task SkillBackfillCursorPassesMissingArchive()
+    {
+        using var host = new Host();
+        using var client = host.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", AdminToken);
+        var db = host.Services.GetRequiredService<IPackageDatabase>();
+        Assert.True(db.AddSkill("a-missing", "1.0.0", "fixture", "synthetic"));
+        await host.Publish("b-present", review: false);
+        const string endpoint = "/api/security/skills/backfill?limit=1";
+        using var first = await client.PostAsync(endpoint, null);
+        first.EnsureSuccessStatusCode();
+        using var firstPage = JsonDocument.Parse(await first.Content.ReadAsStringAsync());
+        var root = firstPage.RootElement;
+        Assert.Equal("missing_archive", root.GetProperty("issues")[0].GetProperty("reason").GetString());
+        var cursor = root.GetProperty("next");
+        Assert.Equal("a-missing", cursor.GetProperty("afterName").GetString());
+        using var second = await client.PostAsync(endpoint + "&afterName=a-missing&afterVersion=1.0.0", null);
+        second.EnsureSuccessStatusCode();
+        using var secondPage = JsonDocument.Parse(await second.Content.ReadAsStringAsync());
+        Assert.Equal(1, secondPage.RootElement.GetProperty("queued").GetInt32());
+        Assert.Equal(JsonValueKind.Null, secondPage.RootElement.GetProperty("next").ValueKind);
+    }
+
+    [Fact]
+    public async Task SkillIntegrityDistinguishesComputingFromVerification()
+    {
+        using var host = new Host();
+        var (digest, _) = await host.Publish("checksum-fixture", review: false);
+        var db = host.Services.GetRequiredService<IPackageDatabase>();
+        var blobs = host.Services.GetRequiredService<BlobStore>();
+        var security = host.Services.GetRequiredService<SkillSecurityStore>();
+        var result = JsonSerializer.SerializeToElement(PackoryMcpTools.VerifySkillIntegrity(
+            "checksum-fixture", "1.0.0", db, blobs, security, new Settings { SkillSecurityEnforced = false }));
+        Assert.Equal("digest_computed", result.GetProperty("status").GetString());
+        Assert.Equal(digest, result.GetProperty("sha256").GetString());
+        Assert.False(result.GetProperty("approvedUnderPolicy").GetBoolean());
     }
 
     private static Task<McpClient> Connect(HttpClient http, CancellationToken ct,

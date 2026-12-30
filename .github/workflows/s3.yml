@@ -6,6 +6,8 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 jobs:
   s3:
     name: S3 backend integration
@@ -33,6 +35,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ env.SOURCE_SHA }}
+      - name: Verify checked-out source revision
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: '3.12'
@@ -43,6 +49,10 @@ jobs:
         with:
           node-version: 22
           package-manager-cache: false
+      - name: Require disposable PostgreSQL and S3 emulator fixtures
+        run: |
+          test -n "$PACKORY_TEST_POSTGRES"
+          test "$PACKORY_TEST_S3" = 'http://127.0.0.1:5000'
       - name: Install local open-source S3 emulator
         run: python -m pip install 'moto[server]==5.2.3'
       - name: Start emulator
@@ -76,11 +86,34 @@ jobs:
           AWS_SECRET_ACCESS_KEY: test
           AWS_DEFAULT_REGION: us-east-1
         run: python3 -m unittest discover -s tests -p test_pg_s3_restore_e2e.py -v
-      - name: Test real AWS S3 client requests
-        run: dotnet test tests/Packory.Tests/Packory.Tests.csproj -c Release --filter FullyQualifiedName~S3ProviderTests
+      - name: Test the AWS SDK against the Moto S3 emulator
+        run: |
+          dotnet test tests/Packory.Tests/Packory.Tests.csproj -c Release --filter FullyQualifiedName~S3ProviderTests \
+            --logger 'trx;LogFileName=s3.trx' --results-directory "$RUNNER_TEMP/packory-provider-tests"
       - name: Test PostgreSQL-S3 publication recovery and exclusive writer lease
-        run: dotnet test tests/Packory.Tests/Packory.Tests.csproj -c Release --filter FullyQualifiedName~PostgresS3RecoveryTests
+        run: |
+          dotnet test tests/Packory.Tests/Packory.Tests.csproj -c Release --filter FullyQualifiedName~PostgresS3RecoveryTests \
+            --logger 'trx;LogFileName=recovery.trx' --results-directory "$RUNNER_TEMP/packory-provider-tests"
       - name: Test private feed bundles with PostgreSQL and S3 including cold reads and corruption
-        run: dotnet test tests/Packory.Tests/Packory.Tests.csproj -c Release --filter FullyQualifiedName~FeedProviderRecoveryTests
+        run: |
+          dotnet test tests/Packory.Tests/Packory.Tests.csproj -c Release --filter FullyQualifiedName~FeedProviderRecoveryTests \
+            --logger 'trx;LogFileName=feeds.trx' --results-directory "$RUNNER_TEMP/packory-provider-tests"
+      - name: Verify that the required S3 emulator tests ran
+        run: |
+          python3 - "$RUNNER_TEMP/packory-provider-tests" <<'PY'
+          from pathlib import Path
+          import sys
+          import xml.etree.ElementTree as ET
+
+          reports = Path(sys.argv[1])
+          for suite, minimum in {'s3': 3, 'recovery': 9, 'feeds': 13}.items():
+              results = ET.parse(reports / (suite + '.trx')).getroot().findall('.//{*}UnitTestResult')
+              if len(results) < minimum or any(result.get('outcome') != 'Passed' for result in results):
+                  raise SystemExit(f'Required {suite} fixture tests failed, were skipped, or are missing.')
+              print(f'{suite}: {len(results)} tests passed against disposable fixtures.')
+          PY
       - name: Verify native private feeds with PostgreSQL and S3 (emulator only)
         run: python3 scripts/smoke-feed-providers.py
+      - name: Record external S3 provider coverage
+        if: ${{ always() }}
+        run: echo 'External S3 provider tests were not run. This job uses the local Moto emulator.' >> "$GITHUB_STEP_SUMMARY"

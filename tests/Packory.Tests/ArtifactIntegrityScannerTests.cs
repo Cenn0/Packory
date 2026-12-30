@@ -45,7 +45,8 @@ public sealed class ArtifactIntegrityScannerTests
                 dist = new { integrity = "sha512-" + Convert.ToBase64String(SHA512.HashData(npm)) }
             });
             Assert.True(db.PutNpmVersion(npmName, version, npmInfo, "synthetic",
-                new Dictionary<string, string> { ["latest"] = version }, "test-actor"));
+                new Dictionary<string, string> { ["latest"] = version }, "test-actor",
+                Convert.ToBase64String(SHA512.HashData(npm)), npm.LongLength));
             await StoreAsync(store, NpmEndpoints.NpmKey(npmName, version), npm);
 
             var cargoName = "integritycargo";

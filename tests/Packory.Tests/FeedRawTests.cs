@@ -250,11 +250,11 @@ public sealed class FeedRawTests
         Assert.Throws<InvalidOperationException>(() => new Settings { MaxRawFeedArtifacts = -1 }.Validate());
     }
 
-    [Fact]
+    [PostgresFeedFact]
     public void PostgreSqlRawUsageIsBoundToExactFeedAndProtocol()
     {
         var connection = Environment.GetEnvironmentVariable("PACKORY_TEST_POSTGRES");
-        if (string.IsNullOrWhiteSpace(connection)) return;
+        Assert.False(string.IsNullOrWhiteSpace(connection));
         var db = new PostgresDatabase(new Settings { MetadataProvider = "postgresql", PostgresConnectionString = connection });
         db.Initialize();
         var id = "raw-quota-" + Guid.NewGuid().ToString("N")[..12];

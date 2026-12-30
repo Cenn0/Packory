@@ -17,11 +17,12 @@ namespace Packory.Tests;
 /// <summary>Test real PostgreSQL transactions with Moto S3 conditional writes/deletes.</summary>
 public sealed class PostgresS3RecoveryTests
 {
-    private static Settings? Configure(string directory, string prefix)
+    private static Settings Configure(string directory, string prefix)
     {
         var pg = Environment.GetEnvironmentVariable("PACKORY_TEST_POSTGRES");
         var s3 = Environment.GetEnvironmentVariable("PACKORY_TEST_S3");
-        if (string.IsNullOrWhiteSpace(pg) || string.IsNullOrWhiteSpace(s3)) return null;
+        Assert.False(string.IsNullOrWhiteSpace(pg));
+        Assert.False(string.IsNullOrWhiteSpace(s3));
         var settings = new Settings
         {
             MetadataProvider = "postgresql", BlobProvider = "s3",
@@ -35,12 +36,11 @@ public sealed class PostgresS3RecoveryTests
         return settings;
     }
 
-    [Fact]
+    [PostgresS3FeedFact]
     public async Task PostgreSqlS3OrphanIsQuarantinedAndReversible()
     {
         var dir = Path.Combine(Path.GetTempPath(), "packory-reconcile-" + Guid.NewGuid().ToString("N"));
         var cfg = Configure(dir, "reconcile-" + Guid.NewGuid().ToString("N"));
-        if (cfg is null) return;
         try
         {
             using (var client = new AmazonS3Client(new BasicAWSCredentials("test", "test"),
@@ -52,7 +52,8 @@ public sealed class PostgresS3RecoveryTests
             db.Initialize();
             using var s3 = new S3BlobStore(cfg);
             var recovery = new ArtifactRecovery(cfg, db, s3, NullLogger<ArtifactRecovery>.Instance);
-            var manager = new PublicationRecoveryService(cfg, db, s3, recovery);
+            using var lease = new PostgresSingleWriterLease(cfg);
+            var manager = new PublicationRecoveryService(cfg, db, s3, recovery, lease);
             var name = "orphan." + Guid.NewGuid().ToString("N")[..10];
             var key = NuGetEndpoints.NugetKey(name, "1.0.0");
             var bytes = Encoding.UTF8.GetBytes("immutable orphan, preserve bytes");
@@ -60,6 +61,11 @@ public sealed class PostgresS3RecoveryTests
             Assert.True(await s3.PutAsync(key, new MemoryStream(bytes), 2048, CancellationToken.None));
             var inspected = Assert.Single(manager.Inspect(), x => x.Key == key);
             Assert.Equal("uncommitted-object", inspected.State);
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                () => manager.ResolveAsync(key, inspected.StartedAt, CancellationToken.None));
+            Assert.True(s3.Contains(key));
+            Assert.Null(db.FindQuarantine(key));
+            lease.Acquire();
             var resolved = await manager.ResolveAsync(key, inspected.StartedAt, CancellationToken.None);
             Assert.Equal("quarantined-recoverable", resolved.Outcome);
             Assert.False(s3.Contains(key));
@@ -75,12 +81,11 @@ public sealed class PostgresS3RecoveryTests
         finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
     }
 
-    [Fact]
+    [PostgresS3FeedFact]
     public async Task PreparedEvidenceSurvivesCrashAfterConditionalDelete()
     {
         var dir = Path.Combine(Path.GetTempPath(), "packory-reconcile-" + Guid.NewGuid().ToString("N"));
         var cfg = Configure(dir, "reconcile-" + Guid.NewGuid().ToString("N"));
-        if (cfg is null) return;
         try
         {
             using (var client = new AmazonS3Client(new BasicAWSCredentials("test", "test"),
@@ -89,6 +94,8 @@ public sealed class PostgresS3RecoveryTests
                 await client.PutBucketAsync(new PutBucketRequest { BucketName = cfg.S3Bucket });
             var db = new PostgresDatabase(cfg);
             db.Initialize();
+            using var lease = new PostgresSingleWriterLease(cfg);
+            lease.Acquire();
             using var s3 = new S3BlobStore(cfg);
             var name = "crash." + Guid.NewGuid().ToString("N")[..10];
             var key = NuGetEndpoints.NugetKey(name, "1.0.0");
@@ -100,7 +107,7 @@ public sealed class PostgresS3RecoveryTests
             var recovery = new ArtifactRecovery(cfg, db, s3, NullLogger<ArtifactRecovery>.Instance);
             recovery.Reconcile();
             Assert.Contains(db.PendingPublications(), p => p.Key == key);
-            var result = await new PublicationRecoveryService(cfg, db, s3, recovery)
+            var result = await new PublicationRecoveryService(cfg, db, s3, recovery, lease)
                 .ResolveAsync(key, db.PendingPublications().Single(p => p.Key == key).StartedAt, CancellationToken.None);
             Assert.Equal("quarantined-recoverable", result.Outcome);
             Assert.True(db.FindQuarantine(key)?.Completed);
@@ -120,12 +127,13 @@ public sealed class PostgresS3RecoveryTests
         }
     }
 
-    [Fact]
+    [PostgresS3FeedFact]
     public async Task OneWriterAndReadOnlyReplicaSharePostgreSqlAndS3WithoutSecondWriter()
     {
         var baseConnection = Environment.GetEnvironmentVariable("PACKORY_TEST_POSTGRES");
         var endpoint = Environment.GetEnvironmentVariable("PACKORY_TEST_S3");
-        if (string.IsNullOrWhiteSpace(baseConnection) || string.IsNullOrWhiteSpace(endpoint)) return;
+        Assert.False(string.IsNullOrWhiteSpace(baseConnection));
+        Assert.False(string.IsNullOrWhiteSpace(endpoint));
 
         // Isolated logical database ensures the test never interferes with other package fixtures.
         var databaseName = "packory_replica_" + Guid.NewGuid().ToString("N")[..14];
@@ -230,11 +238,11 @@ public sealed class PostgresS3RecoveryTests
         Assert.True(next.IsHeld());
     }
 
-    [Fact]
+    [PostgresFeedFact]
     public void ConcurrentLeaseDisposalIsIdempotentAndCannotDoubleDisposeConnection()
     {
         var pg = Environment.GetEnvironmentVariable("PACKORY_TEST_POSTGRES");
-        if (string.IsNullOrWhiteSpace(pg)) return;
+        Assert.False(string.IsNullOrWhiteSpace(pg));
         var cfg = new Settings { MetadataProvider = "postgresql", PostgresConnectionString = pg };
         var lease = new PostgresSingleWriterLease(cfg);
         lease.Acquire();
@@ -249,12 +257,12 @@ public sealed class PostgresS3RecoveryTests
         lease.Dispose();
     }
 
-    [Fact]
+    [PostgresFeedFact]
     public void PostgreSqlExclusiveWriterLockPreventsSecondInstance()
     {
-        var dir = Path.Combine(Path.GetTempPath(), "packory-lease-" + Guid.NewGuid().ToString("N"));
-        var cfg = Configure(dir, "lease-" + Guid.NewGuid().ToString("N"));
-        if (cfg is null) return;
+        var pg = Environment.GetEnvironmentVariable("PACKORY_TEST_POSTGRES");
+        Assert.False(string.IsNullOrWhiteSpace(pg));
+        var cfg = new Settings { MetadataProvider = "postgresql", PostgresConnectionString = pg };
         using var first = new PostgresSingleWriterLease(cfg);
         using var second = new PostgresSingleWriterLease(cfg);
         first.Acquire();
@@ -264,11 +272,11 @@ public sealed class PostgresS3RecoveryTests
         second.Acquire();
         Assert.True(second.IsHeld());
     }
-    [Fact]
+    [PostgresFeedFact]
     public void ConnectedBackendWithoutAdvisoryLockMustNotPassWriterLeaseCheck()
     {
         var pg = Environment.GetEnvironmentVariable("PACKORY_TEST_POSTGRES");
-        if (string.IsNullOrWhiteSpace(pg)) return;
+        Assert.False(string.IsNullOrWhiteSpace(pg));
         var cfg = new Settings { MetadataProvider = "postgresql", PostgresConnectionString = pg };
         using var first = new PostgresSingleWriterLease(cfg);
         first.Acquire();
@@ -290,7 +298,7 @@ public sealed class PostgresS3RecoveryTests
         Assert.False(first.IsHeld());
     }
 
-    [Fact]
+    [PostgresS3FeedFact]
     public async Task RecoveryMaintenanceLeavesUnwrittenIntentAndQueuedSkillUntouched()
     {
         // CI uses disposable PostgreSQL and S3 emulation. The app must not run
@@ -298,7 +306,8 @@ public sealed class PostgresS3RecoveryTests
         // existing database under the exclusive maintenance lease.
         var baseConnection = Environment.GetEnvironmentVariable("PACKORY_TEST_POSTGRES");
         var endpoint = Environment.GetEnvironmentVariable("PACKORY_TEST_S3");
-        if (string.IsNullOrWhiteSpace(baseConnection) || string.IsNullOrWhiteSpace(endpoint)) return;
+        Assert.False(string.IsNullOrWhiteSpace(baseConnection));
+        Assert.False(string.IsNullOrWhiteSpace(endpoint));
         var schema = "packory_maintenance_" + Guid.NewGuid().ToString("N")[..12];
         var directory = Path.Combine(Path.GetTempPath(), "packory-maintenance-" + Guid.NewGuid().ToString("N"));
         using var administrator = new NpgsqlConnection(baseConnection);
@@ -371,13 +380,12 @@ public sealed class PostgresS3RecoveryTests
         }
     }
 
-    [Fact]
+    [PostgresS3FeedFact]
     public async Task PrivateFeedNugetPublicationIntentPersistsAndRecoversUsingPostgresAndS3()
     {
         var root = Path.Combine(Path.GetTempPath(), "packory-feed-journal-" +
             Guid.NewGuid().ToString("N"));
         var cfg = Configure(root, "feed-journal-" + Guid.NewGuid().ToString("N")[..12]);
-        if (cfg is null) return;
         // Integration suites share the PostgreSQL service. A global integrity
         // count includes unrelated fixtures stored under other S3 prefixes;
         // isolate this test's metadata as well as its S3 object namespace.

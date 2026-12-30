@@ -284,14 +284,13 @@ public sealed class FeedNpmTests
         using var verify = db.Open();
         using var read = verify.CreateCommand();
         read.CommandText = "SELECT version FROM packory_schema_version WHERE slot=1";
-        Assert.Equal(15, Convert.ToInt32(read.ExecuteScalar()));
+        Assert.Equal(SchemaVersionGuard.Current, Convert.ToInt32(read.ExecuteScalar()));
     }
 
-    [Fact]
+    [PostgresFeedFact]
     public void PostgreSqlV14MigrationRetainsAssetsAndAuditedDeprecationsSurviveReopen()
     {
-        var connection = Environment.GetEnvironmentVariable("PACKORY_TEST_POSTGRES");
-        if (string.IsNullOrWhiteSpace(connection)) return;
+        var connection = Environment.GetEnvironmentVariable("PACKORY_TEST_POSTGRES")!;
         var schema = "npm_annotation_" + Guid.NewGuid().ToString("N")[..12];
         using var admin = new Npgsql.NpgsqlConnection(connection);
         admin.Open();

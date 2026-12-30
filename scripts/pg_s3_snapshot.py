@@ -32,6 +32,7 @@ CORE_TABLES = ("packages", "npm_versions", "npm_tags", "cargo_versions", "pypi_f
                "publication_intents", "recovery_quarantines", "audit_events", "managed_tokens")
 FEED_TABLES = ("feeds", "feed_namespaces", "feed_policies", "feed_upstreams")
 DIGEST_TABLES = ("nuget_digests",)
+NPM_DIGEST_TABLES = ("npm_digests",)
 ISOLATED_FEED_TABLES = ("feed_nuget_versions",)
 RAW_TABLES = ("raw_artifacts",)
 MAVEN_TABLES = ("maven_assets",)
@@ -56,7 +57,7 @@ DATABASE_CONNECTOR_TABLES = ("database_connector_schema", "database_connector_id
 CONNECTOR_TABLE_GROUPS = (MCP_CONNECTOR_TABLES, DATABASE_CONNECTOR_TABLES)
 ALLOWED_TABLES = frozenset((
     *CORE_TABLES, "packory_schema_version", *FEED_TABLES,
-    *DIGEST_TABLES, *ISOLATED_FEED_TABLES, *RAW_TABLES, *MAVEN_TABLES,
+    *DIGEST_TABLES, *NPM_DIGEST_TABLES, *ISOLATED_FEED_TABLES, *RAW_TABLES, *MAVEN_TABLES,
     *GO_TABLES, *FEED_ASSET_TABLES, *FEED_OCI_TABLES, *FEED_NPM_TAG_TABLES, *FEED_CARGO_YANK_TABLES, *FEED_NPM_DEPRECATION_TABLES, *MAVEN_METADATA_TABLES, *SECURITY_REGISTRY_TABLES, *AI_TABLES,
     *MCP_CONNECTOR_TABLES, *DATABASE_CONNECTOR_TABLES))
 SHA = re.compile(r"[0-9a-f]{64}")
@@ -146,7 +147,7 @@ def database_schema_version(connection):
         return 0
     row = connection.execute(
         "SELECT version FROM packory_schema_version WHERE slot=1").fetchone()
-    if not row or type(row[0]) is not int or row[0] not in range(1, 16):
+    if not row or type(row[0]) is not int or row[0] not in range(1, 17):
         raise SnapshotError("Unknown Packory database schema version")
     return row[0]
 
@@ -189,6 +190,7 @@ def metadata_tables(connection):
             (FEED_NPM_TAG_TABLES if version >= 13 else ()) +
             (FEED_CARGO_YANK_TABLES if version >= 14 else ()) +
             (FEED_NPM_DEPRECATION_TABLES if version >= 15 else ()) +
+            (NPM_DIGEST_TABLES if version >= 16 else ()) +
             (MAVEN_METADATA_TABLES if version >= 11 else ()) +
             (SECURITY_REGISTRY_TABLES if version >= 7 else ()) + ai_tables + connector_tables)
 
@@ -844,7 +846,7 @@ def verify(folder):
             raise SnapshotError("Connector ledgers require complete row fingerprint evidence")
         if manifest["schema"] >= 2:
             fingerprints, db_version = pg["table_fingerprints"], pg["database_schema_version"]
-            if type(db_version) is not int or db_version not in range(16):
+            if type(db_version) is not int or db_version not in range(17):
                 raise SnapshotError("Unknown Packory database schema version")
             if db_version >= 10 and manifest["schema"] < 3:
                 raise SnapshotError("V10 requires the complete snapshot format")
@@ -879,6 +881,8 @@ def verify(folder):
                 required.update(FEED_CARGO_YANK_TABLES)
             if db_version >= 15:
                 required.update(FEED_NPM_DEPRECATION_TABLES)
+            if db_version >= 16:
+                required.update(NPM_DIGEST_TABLES)
             # AI was added independently of the core DB version. Older backups
             # without the feature retain their original profile. If any AI
             # evidence is present, all four ledgers are mandatory.

@@ -422,7 +422,7 @@ public sealed class PackoryMcpTools
     }
 
     [McpServerTool(Name = "verify_skill_integrity", ReadOnly = true)]
-    [Description("Verify that a published, reviewed Skill ZIP still matches its immutable approved SHA-256. Does not execute or certify Skill instructions.")]
+    [Description("Return the published Skill ZIP SHA-256 and indicate whether it matched an approved digest.")]
     public static object VerifySkillIntegrity(string name, string version, IPackageDatabase db,
         BlobStore blobs, SkillSecurityStore security, Settings settings)
     {
@@ -436,10 +436,13 @@ public sealed class PackoryMcpTools
         var digest = Convert.ToHexStringLower(SHA256.HashData(bytes));
         return new
         {
-            status = "digest_verified", name, version, sha256 = digest,
+            status = settings.SkillSecurityEnforced ? "digest_verified" : "digest_computed",
+            name, version, sha256 = digest,
             approvedUnderPolicy = settings.SkillSecurityEnforced,
             safeToExecute = false,
-            note = "Integrity and human release decision only; not malware-free or safe-to-execute certification."
+            note = settings.SkillSecurityEnforced
+                ? "The bytes match the approved digest. This check does not evaluate execution safety."
+                : "This checksum was computed without checking an approved digest."
         };
     }
 
