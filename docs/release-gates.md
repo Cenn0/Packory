@@ -48,7 +48,7 @@ If metadata refers to absent/corrupt bytes, or an S3 ETag/conditional delete beh
 
 ## Offline signed evidence acceptance guard
 
-`scripts/verify_release_evidence.py` is a **fail-closed verification helper**, not a production certification service. It requires a locally stored detached RSA-PSS/SHA-256 signature from an **independently controlled release reviewer**, an exact 40-character source commit SHA, and eight signed, current, content-digest-bound report entries:
+`scripts/verify_release_evidence.py` requires a detached RSA-PSS/SHA-256 signature from an **independently controlled release reviewer**, the exact 40-character source commit, the approved candidate artifacts for a public release, and eight signed, current, content-digest-bound reports.
 
 | Gate identifier | Required operator evidence |
 | --- | --- |
@@ -59,18 +59,31 @@ If metadata refers to absent/corrupt bytes, or an S3 ETag/conditional delete beh
 | `security_audit` | Threat-model review, provenance/policy tests, credentials and immutable audit log controls |
 | `slo_faults` | Measured capacity/error budget, alerting, outage and disaster exercises |
 | `load_interop` | Load, fuzz, timeout and native CLI interoperability matrix |
-| `supply_chain` | SBOM, licensing, signed artifacts, digest-pinned image provenance and rollback plan |
+| `supply_chain` | SBOM, licensing, signed artifacts, digest-pinned image provenance, rollback plan and exclusive draft/version-tag writer control |
 
-**Operator workflow:** collect authentic **private** reports from the real intended infrastructure, sanitize or redact the public-facing approval record, independently review each report, and create `release-manifest.json` in an operator-only directory. The strict v1 manifest contains only `schema_version: 1`, `revision`, `audience: "packory-production-acceptance"`, `environment: "isolated-production-like"`, `verifier_key_id`, `issued_at`, `expires_at`, and `gates`. Each gate contains precisely `status: "pass"`, `report: "<basename>.json"` and `sha256: "<64 lowercase hex>"`. Every referenced report must be a unique regular JSON **object** file in the same directory, not a symlink, up to 2 MiB. The verifier rejects malformed UTF-8, duplicate JSON property names and non-finite JSON values even if their raw bytes were correctly hashed and signed. It verifies the signature against exactly the parsed manifest bytes. **JSON validity, hashes and a signature do not establish that the report's operational claims are genuine.** The signed manifest is limited to 32 KiB and expires no later than 30 days after issuance.
+Collect private reports from the intended infrastructure and independently review each gate and the artifacts downloaded from the candidate draft. Create `release-manifest.json` in an operator-only directory. For public promotion, the exact top-level fields are `schema_version` (integer `2`), `revision`, `audience` (`packory-production-acceptance`), `environment` (`isolated-production-like`), `verifier_key_id`, `issued_at`, `expires_at`, `gates` and the four candidate fields below.
+
+| Candidate field | Required contents |
+| --- | --- |
+| `release_tag` | Intended public Git tag, such as `v0.3.0-rc.1` |
+| `candidate_release_id` | Numeric GitHub release ID of the private draft |
+| `distribution` | Exact fields `name`, `bytes` and `sha256` for `packory-VERSION-linux-x64.tar.gz` |
+| `oci` | Exact fields `name`, `bytes`, `sha256`, `manifest_digest` and `reference` for `packory.oci.tar` |
+
+Both `bytes` lengths are integers. The `sha256` fields contain 64 lowercase hex digits. The OCI `manifest_digest` is `sha256:` followed by the lowercase hash of the runnable OCI manifest. The registry `reference` is `ghcr.io/cenn0/packory:VERSION`, with the leading `v` omitted. Compute the archive hashes over the downloaded bytes. Compute the OCI manifest digest over the raw manifest, for example with `skopeo inspect --raw oci-archive:packory.oci.tar | sha256sum` in a shell with `pipefail` enabled.
+
+Each gate contains exactly `status` (`pass`), `report` (a JSON basename) and `sha256` (64 lowercase hex digits). Each report must be a unique regular JSON object file in the evidence directory and at most 2 MiB. The verified manifest is at most 32 KiB and expires within 30 days of issuance. Verification rejects malformed UTF-8, duplicate properties and non-finite JSON values, and checks the signature over the exact manifest bytes. The older `schema_version: 1` can still be checked offline by omitting the three candidate arguments. Public promotion requires version 2.
 
 Sign the **exact manifest bytes** using RSA-PSS/SHA-256 and an independently protected private key (not committed to GitHub):
 
 ```sh
 openssl dgst -sha256 -sign <REVIEWER_PRIVATE_KEY> -sigopt rsa_padding_mode:pss -sigopt rsa_pss_saltlen:-1 -out <EVIDENCE_DIR>/release-manifest.sig <EVIDENCE_DIR>/release-manifest.json
-python3 scripts/verify_release_evidence.py --evidence-dir <EVIDENCE_DIR> --public-key <APPROVED_PUBLIC_KEY> --key-id <VERIFIER_ID> --expected-sha <EXACT_RELEASE_COMMIT_SHA>
+python3 scripts/verify_release_evidence.py --evidence-dir <EVIDENCE_DIR> \
+  --public-key <APPROVED_PUBLIC_KEY> --key-id <VERIFIER_ID> --expected-sha <EXACT_RELEASE_COMMIT_SHA> \
+  --candidate-dir <DOWNLOADED_ARTIFACTS_DIR> --release-tag <PUBLIC_TAG> --candidate-release-id <DRAFT_ID>
 ```
 
-The command returns nonzero and prints `BLOCKED` for a missing, unsigned, tampered, expired, inconsistent or incomplete set of evidence. Never publish raw evidence, actual endpoint names, signer private keys, internal logs or operator identities. It performs **no network access and no infrastructure mutations**.
+The candidate directory for the offline check contains the two signed archives. Verification checks the whole-file hashes, the OCI manifest and image source, revision and architecture. The verifier runs offline and returns nonzero with `BLOCKED` for missing, unsigned, tampered, expired, inconsistent or incomplete evidence. Keep private reports, actual endpoint names, signer keys, internal logs and operator identities out of public release assets.
 
 **Important:** An operator can sign misleading reports. Cryptographic envelope authentication and file integrity are necessary but **not sufficient** for independent validation of test provenance, realistic coverage, achieved RPO/RTO/SLO or production safety. Without real-provider acceptance and independently reviewed records, issue #36 remains open. The CI job executes **synthetic negative tests of the verifier**, not an actual release acceptance.
 

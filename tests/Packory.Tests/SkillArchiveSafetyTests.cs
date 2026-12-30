@@ -78,6 +78,9 @@ public sealed class SkillArchiveSafetyTests
     [InlineData("name: hello-world\ndescription: Test\n\"description\": Other")]
     [InlineData("name: hello-world\ndescription: [invalid scalar]")]
     [InlineData("name: hello-world\ndescription: Test\nmetadata: [unterminated")]
+    [InlineData("name: hello-world\ndescription: Test\nmetadata: &label ordinary")]
+    [InlineData("name: hello-world\ndescription: Test\nmetadata: *label")]
+    [InlineData("name: hello-world\ndescription: Test\nmetadata: { ? [one, two] : value }")]
     public void InvalidOrAmbiguousYamlIsRejectedBeforeStaging(string fields)
     {
         var markdown = "---\n" + fields + "\n---\n# Test\n";

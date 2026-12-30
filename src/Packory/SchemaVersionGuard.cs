@@ -7,12 +7,13 @@ namespace Packory;
 /// Explicit forward-only database versions. V11 introduced mutable Maven
 /// metadata; V12 permits G-level plugin mappings; V13 adds private npm mutable tag pointers;
 /// V14 adds feed-local Cargo yank pointers; V15 adds private npm deprecation overlays.
+/// V16 adds immutable digests for globally hosted and mirrored npm tarballs.
 /// Immutable global/private artifact rows and keys remain unchanged.
 /// </summary>
 public static class SchemaVersionGuard
 {
     private const int Baseline = 1;
-    public const int Current = 15;
+    public const int Current = 16;
 
     private static int RequireKnown(object? value)
     {
@@ -63,6 +64,15 @@ public static class SchemaVersionGuard
         CREATE TABLE IF NOT EXISTS nuget_digests (
             name TEXT NOT NULL, version TEXT NOT NULL,
             sha512 TEXT NOT NULL, size BIGINT NOT NULL CHECK(size>=0),
+            origin TEXT NOT NULL CHECK(origin IN ('hosted','mirror')),
+            PRIMARY KEY(name,version)
+        );
+        """;
+
+    private const string NpmDigestSchema = """
+        CREATE TABLE IF NOT EXISTS npm_digests (
+            name TEXT NOT NULL, version TEXT NOT NULL,
+            sha512 TEXT NOT NULL, size BIGINT NOT NULL CHECK(size>0),
             origin TEXT NOT NULL CHECK(origin IN ('hosted','mirror')),
             PRIMARY KEY(name,version)
         );
@@ -442,6 +452,13 @@ public static class SchemaVersionGuard
             deprecations.CommandText = FeedNpmDeprecationSchema;
             deprecations.ExecuteNonQuery();
         }
+        if (version < 16)
+        {
+            using var npmDigests = connection.CreateCommand();
+            npmDigests.Transaction = tx;
+            npmDigests.CommandText = NpmDigestSchema;
+            npmDigests.ExecuteNonQuery();
+        }
         using (var stamp = connection.CreateCommand())
         {
             stamp.Transaction = tx;
@@ -588,6 +605,11 @@ public static class SchemaVersionGuard
         {
             using var deprecations = new NpgsqlCommand(FeedNpmDeprecationSchema, connection, tx);
             deprecations.ExecuteNonQuery();
+        }
+        if (version < 16)
+        {
+            using var npmDigests = new NpgsqlCommand(NpmDigestSchema, connection, tx);
+            npmDigests.ExecuteNonQuery();
         }
         using (var stamp = new NpgsqlCommand(
             "UPDATE packory_schema_version SET version=@version,applied_at=@at WHERE slot=1 AND version=@previous",

@@ -6,6 +6,8 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 jobs:
   scanner:
     runs-on: ubuntu-latest
@@ -14,6 +16,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ env.SOURCE_SHA }}
+      - name: Verify checked-out source revision
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
       - name: Verify networkless AI relay and manifest contracts
         run: |
           python3 -m py_compile workers/skillspector/ai_worker.py

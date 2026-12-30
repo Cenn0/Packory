@@ -93,13 +93,13 @@ public sealed record SkillAiConfiguration
 
     public void Validate(SkillAiDeployment deployment, bool hasSecret)
     {
-        if (Revision < 0 || Trigger is not ("manual" or "suspicious" or "always") ||
+        if (Revision < 0 || Trigger is not ("manual" or "suspicious" or "always" or "new-only") ||
             TimeoutSeconds is < 15 or > 600 || MaxConcurrentScans is < 1 or > 4 ||
             MaxRequestsPerScan is < 1 or > 64 || MaxPromptBytes is < 1024 or > 131072 ||
             MaxOutputTokens is < 64 or > 16384 || MonthlyBudgetMicroUsd is < 0 or > 1_000_000_000_000 ||
             InputUsdPerMillionTokens is < 0 or > 1000 || OutputUsdPerMillionTokens is < 0 or > 1000 ||
             OutputLanguage is not ("English" or "German") ||
-            (RequireForApproval && (!Enabled || Trigger == "suspicious")))
+            (RequireForApproval && (!Enabled || Trigger is "suspicious" or "new-only")))
             throw new InvalidDataException("Invalid AI policy or limits.");
         var endpoint = deployment.Resolve(EndpointId);
         if (Model is null || Model.Length > 160 || (Model.Length > 0 &&

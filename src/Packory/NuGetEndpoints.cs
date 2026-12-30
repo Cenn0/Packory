@@ -118,9 +118,13 @@ public static class NuGetEndpoints
             if (Access.RequireNativeNuget(ctx, settings) is { } denied) return denied;
             if (!Names.Nuget(id) || string.IsNullOrEmpty(suffix)) return Results.BadRequest();
             if (settings.DeniesNuget(id)) return Results.StatusCode(403);
-            var resource = await NugetRegistration.GetResource(id.ToLowerInvariant(), Uri.UnescapeDataString(suffix),
-                settings, db, blobs, clients.CreateClient("upstream"), ctx.RequestAborted);
-            return resource is null ? Results.NotFound() : Results.Json(resource);
+            try
+            {
+                var resource = await NugetRegistration.GetResource(id.ToLowerInvariant(), Uri.UnescapeDataString(suffix),
+                    settings, db, blobs, clients.CreateClient("upstream"), ctx.RequestAborted);
+                return resource is null ? Results.NotFound() : Results.Json(resource);
+            }
+            catch (NugetRegistrationUnavailableException) { return Results.StatusCode(503); }
         });
 
         app.MapGet("/nuget/v3/search", (string? q, int? skip, int? take, Settings settings, IPackageDatabase db, HttpContext ctx) =>
@@ -209,21 +213,7 @@ public static class NuGetEndpoints
         // A concurrent reader must never observe a partially verified or mismatched package.
         await using var stream = await response.Content.ReadAsStreamAsync(ct);
         var bytes = await BlobStore.ReadBoundedAsync(stream, settings.MaxArtifactBytes, ct);
-        var checksumUrl = settings.NugetUpstreamUrl.TrimEnd('/') + $"/{id}/{version}/{id}.{version}.nupkg.sha512";
-        using var checksumResponse = await http.GetAsync(checksumUrl, HttpCompletionOption.ResponseHeadersRead, ct);
-        // Do not silently cache a mirror artifact without upstream integrity evidence.
-        if (!checksumResponse.IsSuccessStatusCode)
-            throw new InvalidDataException("NuGet upstream SHA512 checksum unavailable");
-        {
-            // Bound the checksum document; a Base64-encoded SHA-512 checksum is 88 chars.
-            await using var checksumStream = await checksumResponse.Content.ReadAsStreamAsync(ct);
-            var checksumBytes = await BlobStore.ReadBoundedAsync(checksumStream, 1024, ct);
-            var expected = System.Text.Encoding.UTF8.GetString(checksumBytes).Trim();
-            var actual = Convert.ToBase64String(SHA512.HashData(bytes));
-            if (!CryptographicOperations.FixedTimeEquals(
-                System.Text.Encoding.UTF8.GetBytes(expected), System.Text.Encoding.UTF8.GetBytes(actual)))
-                throw new InvalidDataException("NuGet upstream SHA512 checksum mismatch");
-        }
+        await NugetUpstreamIntegrity.VerifyAsync(settings, http, id, version, bytes, ct);
         Nuspec spec;
         using (var archive = new MemoryStream(bytes, writable: false))
         {

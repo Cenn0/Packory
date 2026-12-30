@@ -1,5 +1,14 @@
 # Operations and security guidance
 
+## NuGet registration upgrade
+
+For the official nuget.org mirror, remove any explicit override of the old
+`https://api.nuget.org/v3/registration5-semver2/` default or set
+`PACKORY_NUGET_REGISTRATION_URL` to `https://api.nuget.org/v3/registration5-gz-semver2/`.
+Check configuration files as well as environment variables. The catalog SHA-512
+fallback requires both official endpoints when the checksum sidecar is missing.
+Leave custom upstreams on their own matching registration endpoints.
+
 ## Deployment topology
 
 Deploy one Packory instance behind a TLS reverse proxy on a controlled host. The default Compose file publishes `127.0.0.1:8080:8080` and stores data in a named Docker volume. Set `PACKORY_PUBLIC_BASE_URL` to the externally reachable HTTPS origin, because it is embedded in NuGet service-index and npm download URLs. Do **not** enable untrusted forwarded header handling and do **not** put sensitive token material in checked-in examples.
@@ -21,7 +30,7 @@ Deploy one Packory instance behind a TLS reverse proxy on a controlled host. The
 | `PACKORY_DATA_DIRECTORY` | `./data` or `/data` in Docker | SQLite + blob root |
 | `PACKORY_PUBLIC_BASE_URL` | `http://localhost:8080` | Absolute public origin; browser SSO requires HTTPS except on loopback |
 | `PACKORY_NUGET_UPSTREAM_URL` | `https://api.nuget.org/v3-flatcontainer/` | Trusted NuGet flat container |
-| `PACKORY_NUGET_REGISTRATION_URL` | `https://api.nuget.org/v3/registration5-semver2/` | Trusted NuGet registration source |
+| `PACKORY_NUGET_REGISTRATION_URL` | `https://api.nuget.org/v3/registration5-gz-semver2/` | Trusted NuGet registration source |
 | `PACKORY_NPM_UPSTREAM_URL` | `https://registry.npmjs.org/` | Trusted npm upstream |
 | `PACKORY_ANONYMOUS_READ` | `true` | Permit unauthenticated registry read |
 | `PACKORY_OCI_AUTHENTICATED_PING` | `false` | Require writer authentication for Docker `/v2/` negotiation even if generic reads are anonymous; see OCI docs for pull tradeoff |
@@ -34,6 +43,7 @@ Deploy one Packory instance behind a TLS reverse proxy on a controlled host. The
 | `PACKORY_OIDC_CLIENT_ID` | *(unset)* | Optional confidential web-client ID for browser code + PKCE |
 | `PACKORY_OIDC_CLIENT_SECRET_FILE` | *(unset)* | Secret file, operator-mounted (or use `PACKORY_OIDC_CLIENT_SECRET`) |
 | `PACKORY_OIDC_WEB_SCOPE` | *(unset)* | Optional custom browser-client scope for role claims; request only a scope assigned to this OIDC provider |
+| `PACKORY_OIDC_POST_LOGOUT_REDIRECT_ENABLED` | `true` | Include the registered Packory return address in the provider logout request. Set to `false` for providers such as Authentik 2026.8.0 that require an ID token hint for post-logout redirection. See [browser SSO](oidc-keycloak.md#endpoints-and-session-protections). |
 | `PACKORY_BROWSER_NATIVE_PUBLISH_ENABLED` | `false` | Allow CSRF-protected browser SSO on the existing NuGet, npm, Cargo, PyPI, OCI, Maven, Go and Raw native write paths. Requires confidential OIDC browser SSO; native reads and MCP remain bearer-only. |
 | `PACKORY_TRUSTED_PROXY_IP` | *(unset)* | Exact reverse-proxy IP allowed to supply `X-Forwarded-Proto`; needed for HTTPS browser SSO behind TLS termination |
 | `PACKORY_MAX_RAW_FEED_BYTES` | `0` (disabled) | Logical committed-byte limit independently applied to every private Raw feed; 0–1 TiB. |
@@ -191,6 +201,15 @@ before transferring ownership; active-active remains unsupported.
 
 `GET /health/live` is liveness; `GET /health/ready` checks the selected metadata and artifact providers. These endpoints are unauthenticated and intentionally show no identifiers/secrets. Logs use the standard ASP.NET Core logger.
 
+For a filesystem writer, `/health/ready` returns HTTP 503 with
+`blob-filesystem-unavailable` if `data/blobs` is missing or is not a
+directory. Linux also checks free space on the actual blob mount, including
+a separate mount. With the Linux libc access check available, readiness
+requires effective write and search access to the directory. On Linux x64
+and arm64, the filesystem check also rejects read-only mounts and exhausted
+inodes when the filesystem reports an inode limit. Monitor storage headroom
+and quota separately. Readiness does not reserve capacity for an upload.
+
 Default filesystem/SQLite data layout (PostgreSQL and S3 keep their authoritative data in their configured external services):
 
 ```text
@@ -219,6 +238,10 @@ local blob root; when reached, new writes fail HTTP 507 **before publication**.
 The accounting is serialized inside a single Packory process; multiple processes,
 external writers and S3 object stores are outside this guarantee. Bound the HTTP
 upload limit independently; temporary in-flight files still consume disk space.
+On the filesystem provider, blob writes rejected by Linux for exhausted
+space or quota, or by Windows for a full disk, also return HTTP 507.
+Readiness is a point-in-time check. An in-progress upload can exhaust
+the remaining space after a ready response.
 
 Administrators may invoke `POST /api/admin/cache/mutable/evict` with their token
 to drop only re-fetchable **npm packument** and **NuGet registration** cache files.
@@ -601,3 +624,11 @@ There are at most 100 active database definitions, 32 queries per definition and
 Only an active writer executes connectors. An in-flight call and a configuration mutation share a bounded gate; a successful disable/delete denies subsequent calls, while a busy operation may return 429. External effects already dispatched are not rolled back by a later local disable or lease loss. Use deployment-owned firewall/network policy if every driver connection or certificate lookup must be restricted.
 
 Back up the metadata and private keyring together, with separate secure handling for the keyring. SQLite backups naturally include the connector tables. The PostgreSQL/S3 snapshot manifest and restore verifier include the remote connector configuration/audit/ID family and the database schema/configuration/audit/ID family as complete optional groups. Partial groups, omitted identity ledgers and mismatched connector fingerprints fail verification; genuine older snapshots without connector tables remain supported. Restore tombstones as well as current definitions so deleted IDs cannot inherit old grants. Restart with outbound execution disabled, verify trusted targets and credentials, then re-enable and test approved queries. The archive never replaces the need to preserve the keyring and appropriate filesystem permissions.
+
+## Private build receipt discovery
+
+[Private build lookup](build-handoff.md#private-discovery) adds opt-in
+find_project_artifacts for an explicitly authorized OIDC reader of one
+private Raw feed. PACKORY_BUILD_DISCOVERY_ENABLED defaults to false.
+Managed feed readers use the CLI. The global catalog remains unchanged.
+Broader feed enumeration and native installation guidance remain open.

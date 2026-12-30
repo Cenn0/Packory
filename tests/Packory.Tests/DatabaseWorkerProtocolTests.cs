@@ -114,6 +114,7 @@ public sealed class DatabaseWorkerProtocolTests
     [InlineData("""{"columns":["value"],"rows":[{"value":1},{"value":2},{"value":3}],"truncated":false}""")]
     [InlineData("""{"columns":["value"],"rows":[],"truncated":false,"sourceDataUntrusted":false}""")]
     [InlineData("""{"columns":["value"],"rows":[{"value":"synthetic-secret-only"}],"truncated":false}""")]
+    [InlineData("""{"columns":["synthetic-secret-only"],"rows":[],"truncated":false}""")]
     public void Compromised_worker_cannot_serialize_unbounded_or_nested_results(string payload)
     {
         var result = JsonSerializer.Deserialize<DatabaseQueryResult>(payload,

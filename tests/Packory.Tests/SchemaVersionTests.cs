@@ -1,5 +1,6 @@
 using Npgsql;
 using Packory;
+using System.Security.Cryptography;
 using Xunit;
 
 namespace Packory.Tests;
@@ -24,6 +25,47 @@ public sealed class SchemaVersionTests
             cmd.CommandText = "SELECT version FROM packory_schema_version WHERE slot=1";
             Assert.Equal(SchemaVersionGuard.Current, Convert.ToInt32(cmd.ExecuteScalar()));
             Assert.Equal("hosted", db.PackageOrigin("nuget", "version.test", "1.0.0"));
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public void SqliteV15ToV16KeepsLegacyNpmAndPinsOnlyVerifiedWrites()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "packory-npm-ledger-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var db = new Database(new Settings { DataDirectory = root });
+            db.Initialize();
+            const string name = "legacy-package";
+            const string version = "1.0.0";
+            db.UpsertPackage("npm", name, version, "legacy", "mirror");
+            using (var connection = db.Open())
+            using (var cmd = connection.CreateCommand())
+            {
+                cmd.CommandText = """
+                    DROP TABLE npm_digests;
+                    UPDATE packory_schema_version SET version=15 WHERE slot=1;
+                    """;
+                cmd.ExecuteNonQuery();
+            }
+            Assert.False(db.IsHealthy());
+            db.Initialize();
+            Assert.True(db.IsHealthy());
+            Assert.Equal("mirror", db.PackageOrigin("npm", name, version));
+            Assert.Null(db.GetNpmDigest(name, version));
+
+            var exact = Convert.ToBase64String(SHA512.HashData("original fixture"u8));
+            var other = Convert.ToBase64String(SHA512.HashData("different fixture"u8));
+            Assert.True(db.UpsertNpmMirror(name, version, "verified", exact, 16));
+            Assert.True(db.UpsertNpmMirror(name, version, "retry", exact, 16));
+            Assert.False(db.UpsertNpmMirror(name, version, "substitute", other, 17));
+            Assert.False(db.UpsertNpmMirror(name, version, "different length", exact, 17));
+            Assert.False(db.PutNpmVersion(name, version, "{}", "hosted overwrite",
+                new Dictionary<string, string> { ["latest"] = version }, "fixture", exact, 16));
+            Assert.Null(db.NpmVersion(name, version));
+            Assert.Empty(db.NpmHosted(name).Tags);
+            Assert.Equal(new NpmDigest(exact, 16, "mirror"), db.NpmDigests(name)[version]);
         }
         finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
     }
@@ -254,7 +296,7 @@ public sealed class SchemaVersionTests
             Assert.Equal(checksum, db.GetFeedNugetRevision(
                 "old-nuget", "same.package", "1.0.0")?.Sha512);
             Assert.Equal("nuget", db.Feed("old-nuget")?.Kind);
-            Assert.Equal(15, SchemaVersionGuard.Current);
+            Assert.Equal(16, SchemaVersionGuard.Current);
             Assert.True(db.TryCreateDraftFeed(new FeedDefinition("new-raw", "raw",
                 "hosted", "private", "New private Raw", false, now, now), "fixture"));
             Assert.True(db.TrySetHostedFeedEnabled("new-raw", "raw", true, "fixture"));
@@ -345,11 +387,10 @@ public sealed class SchemaVersionTests
         finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
     }
 
-    [Fact]
+    [PostgresFeedFact]
     public void PostgresV8ToV9KeepsFeedRowsAndWidensTheGoConstraint()
     {
-        var connectionString = Environment.GetEnvironmentVariable("PACKORY_TEST_POSTGRES");
-        if (string.IsNullOrWhiteSpace(connectionString)) return;
+        var connectionString = Environment.GetEnvironmentVariable("PACKORY_TEST_POSTGRES")!;
         var schema = "packory_feed_v9_" + Guid.NewGuid().ToString("N");
         using var admin = new NpgsqlConnection(connectionString);
         admin.Open();
@@ -512,11 +553,10 @@ public sealed class SchemaVersionTests
         finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
     }
 
-    [Fact]
+    [PostgresFeedFact]
     public void PostgresV9ToV10PreservesRowsAndEnforcesOciTagAndZeroByteConstraints()
     {
-        var connectionString = Environment.GetEnvironmentVariable("PACKORY_TEST_POSTGRES");
-        if (string.IsNullOrWhiteSpace(connectionString)) return;
+        var connectionString = Environment.GetEnvironmentVariable("PACKORY_TEST_POSTGRES")!;
         var schema = "packory_feed_v10_" + Guid.NewGuid().ToString("N");
         using var admin = new NpgsqlConnection(connectionString);
         admin.Open();
@@ -627,11 +667,10 @@ public sealed class SchemaVersionTests
         finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
     }
 
-    [Fact]
+    [PostgresFeedFact]
     public void PostgreSqlUsesSameBaseline()
     {
-        var connectionString = Environment.GetEnvironmentVariable("PACKORY_TEST_POSTGRES");
-        if (string.IsNullOrWhiteSpace(connectionString)) return;
+        var connectionString = Environment.GetEnvironmentVariable("PACKORY_TEST_POSTGRES")!;
         // Baseline counts must not include hosted feeds from other provider tests.
         var schema = "packory_schema_" + Guid.NewGuid().ToString("N");
         using var administrator = new NpgsqlConnection(connectionString);

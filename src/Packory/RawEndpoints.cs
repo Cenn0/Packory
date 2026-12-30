@@ -39,7 +39,9 @@ public static class RawEndpoints
             if (!Valid(name, version)) return Results.BadRequest(new { error = "Invalid artifact coordinates" });
             if (Access.RequireNamespace(ctx, cfg, "raw", name) is { } namespaceDenied)
                 return namespaceDenied;
-            if (ctx.Request.ContentLength is 0 or < 0)
+            if (ctx.Request.ContentLength is null)
+                return Results.StatusCode(StatusCodes.Status411LengthRequired);
+            if (ctx.Request.ContentLength <= 0)
                 return Results.BadRequest(new { error = "Empty artifact" });
             if (ctx.Request.ContentLength > cfg.MaxArtifactBytes)
                 return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
@@ -49,7 +51,8 @@ public static class RawEndpoints
 
             using var gate = await locks.AcquireAsync("raw", name, version, ctx.RequestAborted);
             var key = Key(name, version);
-            if (db.GetRawArtifact(name, version) is not null || blobs.Contains(key))
+            if (db.GetRawArtifact(name, version) is not null ||
+                await blobs.ContainsAsync(key, ctx.RequestAborted))
                 return Results.Conflict(new { error = "Immutable raw artifact exists" });
 
             // Persist the recovery intent BEFORE writing bytes. The publication transaction
@@ -60,7 +63,7 @@ public static class RawEndpoints
                 if (!await blobs.PutAsync(key, ctx.Request.Body, cfg.MaxArtifactBytes,
                     ctx.RequestAborted))
                     return Results.Conflict(new { error = "Immutable raw artifact collision" });
-                var path = blobs.Existing(key) ??
+                var path = await blobs.ExistingAsync(key, ctx.RequestAborted) ??
                     throw new InvalidDataException("Raw artifact missing after storage acknowledgement");
                 var length = new FileInfo(path).Length;
                 if (length == 0) throw new InvalidDataException("Empty artifact is not accepted");
@@ -112,7 +115,7 @@ public static class RawEndpoints
                 artifact.Size is <= 0 || artifact.Size > cfg.MaxArtifactBytes ||
                 !ValidMediaType(artifact.MediaType))
                 return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
-            var path = blobs.Existing(Key(name, version));
+            var path = await blobs.ExistingAsync(Key(name, version), ctx.RequestAborted);
             if (path is null || !await ArtifactDigests.MatchesSha256Async(
                 path, artifact.Sha256, artifact.Size, ctx.RequestAborted))
                 return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);

@@ -83,10 +83,12 @@ public static class SkillEndpoints
         });
 
         app.MapPost("/api/skills", async (Settings settings, IPackageDatabase db, BlobStore blobs, ArtifactLocks locks,
-            SkillSecurityStore security, HttpContext ctx) =>
+            SkillSecurityStore security, SkillAiStore ai, HttpContext ctx) =>
         {
             if (Access.Require(ctx, settings, write: true) is { } denied) return denied;
             if (!ctx.Request.HasFormContentType) return Results.BadRequest(new { error = "Expected multipart form-data" });
+            // Bind intake to the policy observed before accepting this upload.
+            var intake = settings.SkillSecurityEnforced ? ai.NewSkillIntakeRevision() : null;
             var form = await ctx.Request.ReadFormAsync(ctx.RequestAborted);
             var version = form["version"].ToString();
             if (!Names.Version(version) || form.Files.Count != 1) return Results.BadRequest(new { error = "Expected version and one ZIP file" });
@@ -120,7 +122,7 @@ public static class SkillEndpoints
                 var receiptHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(receipt)));
                 var receiptExpiresAt = DateTimeOffset.UtcNow.AddDays(90).ToString("O");
                 if (!security.TryStage(manifest.Name, version, manifest.Description, digest, stagingKey,
-                    receiptHash, receiptExpiresAt))
+                    receiptHash, receiptExpiresAt, intake))
                     return Results.Conflict();
                 ctx.Response.Headers.CacheControl = "no-store";
                 return Results.Json(new { name = manifest.Name, version,
