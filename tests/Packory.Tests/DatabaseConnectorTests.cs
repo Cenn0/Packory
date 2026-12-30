@@ -320,13 +320,19 @@ public sealed class DatabaseConnectorTests
 
     [Theory]
     [InlineData("SELECT 1 # hidden MySQL comment")]
-    [InlineData("SELECT 1 # comment\\nDROP TABLE records")]
-    [InlineData("SELECT 1\\n# comment")]
+    [InlineData("SELECT 1\n# comment")]
     public void Query_policy_rejects_mysql_hash_comments_outside_literals(string sql)
     {
         foreach (var provider in new[] { "mysql", "mariadb" })
             Assert.Throws<InvalidDataException>(() => DatabaseConnectorPolicy.ValidateQuery(
                 new("lookup", "Fixture", sql, [], 10, 5), provider));
+    }
+
+    [Fact]
+    public void Query_policy_preserves_the_postgresql_hash_operator()
+    {
+        DatabaseConnectorPolicy.ValidateQuery(
+            new("lookup", "Fixture", "SELECT 5 # 3 AS bit_difference", [], 10, 5), "postgresql");
     }
 
     [Fact]

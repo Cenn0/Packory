@@ -162,7 +162,7 @@ public sealed class DatabaseConnectorPolicy
                 quoted = !quoted;
                 tokens.Append(' ');
             }
-            else if (!quoted && sql[i] == '#')
+            else if (!quoted && sql[i] == '#' && provider is ("mysql" or "mariadb"))
                 throw new InvalidDataException("Only a single approved SELECT template is allowed.");
             else tokens.Append(quoted ? ' ' : sql[i]);
         }
